@@ -1,0 +1,12 @@
+venv/
+data/
+__pycache__/
+*.pyc
+Loupe.exe
+tests/out/
+real-eyes-out/
+# private working notes
+CLAUDE.md
+HANDOFF.md
+SDD Loupe.md
+tests/motion_capture.py

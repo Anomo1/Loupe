@@ -1,0 +1,15 @@
+# Install PyTorch first (setup.cmd picks the GPU or CPU build), then: pip install -r requirements.txt
+torch>=2.1
+transformers>=4.40
+numpy
+scipy
+Pillow
+curl_cffi>=0.7
+gallery-dl
+fastapi
+uvicorn
+pywebview>=5
+send2trash
+# tests
+httpx
+playwright
