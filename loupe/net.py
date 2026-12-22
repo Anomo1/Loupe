@@ -5,13 +5,14 @@ import ipaddress
 import socket
 import time
 import urllib.parse as up
+import urllib.request
 
 from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession
 
 MAX_BYTES = 40 * 1024 * 1024
 # Image CDNs speak HTTP/2, so 10 requests share one connection; 500 images took 41 s at 4 and 20 s at 12 (tests/bench.py).
-UA_PLAIN = "Loupe/0.3 (desktop image finder; https://github.com/Anomo1/Loupe)"
+UA_PLAIN = "Loupe/0.4 (desktop image finder; https://github.com/Anomo1/Loupe)"
 PER_HOST = int(__import__("os").environ.get("LOUPE_PER_HOST", "10"))
 SLOW_HOST = 2  # a host that answered 429 (too many requests) gets this many from then on
 
@@ -63,14 +64,28 @@ def _is_public(host):
     return _public_ip(host) is not None
 
 
+def system_proxy():
+    """The proxy set in Windows or in the environment. Many offices, schools and countries only reach the web through one."""
+    try:
+        p = urllib.request.getproxies()
+    except Exception:
+        return None
+    one = p.get("https") or p.get("http") or p.get("all")
+    if not one:
+        return None
+    return one if "://" in one else "http://" + one
+
+
 class Net:
     def __init__(self):
-        self.s = AsyncSession(impersonate="chrome", timeout=25, max_clients=48)
+        px = {"proxy": p} if (p := system_proxy()) else {}
+        self.px = px
+        self.s = AsyncSession(impersonate="chrome", timeout=25, max_clients=48, **px)
         # Untrusted image addresses use their own session. Its RESOLVE list pins every host to the public
         # address that check() approved, so a DNS answer that changes later (rebinding) is never used.
-        self.si = AsyncSession(impersonate="chrome", timeout=25, max_clients=48, curl_options={CurlOpt.RESOLVE: []})
+        self.si = AsyncSession(impersonate="chrome", timeout=25, max_clients=48, curl_options={CurlOpt.RESOLVE: []}, **px)
         # User-named APIs (image boards): plain User-Agent, same pinned addresses as the image session.
-        self.su = AsyncSession(timeout=25, headers={"User-Agent": UA_PLAIN}, curl_options={CurlOpt.RESOLVE: []})
+        self.su = AsyncSession(timeout=25, headers={"User-Agent": UA_PLAIN}, curl_options={CurlOpt.RESOLVE: []}, **px)
         self.pins = {}
         self._hosts = {}
 
@@ -129,7 +144,7 @@ class Net:
     async def get_plain(self, url, **kw):
         """GET without the browser fingerprint, for APIs that ask bots to say who they are (Danbooru)."""
         if getattr(self, "sp", None) is None:
-            self.sp = AsyncSession(timeout=25, headers={"User-Agent": UA_PLAIN})
+            self.sp = AsyncSession(timeout=25, headers={"User-Agent": UA_PLAIN}, **getattr(self, "px", {}))
         async with self._sem(host_of(url)):
             return await self.sp.get(url, **kw)
 
@@ -157,14 +172,16 @@ class Net:
             return json.loads(text) if text.strip() else None  # some APIs answer an empty body for "no results"
         raise Refused("too many redirects")
 
-    async def fetch_image(self, url, referer=None, max_bytes=MAX_BYTES):
+    async def fetch_image(self, url, referer=None, max_bytes=MAX_BYTES, accept=None, landed=None):
         """Download an image from an untrusted address. Returns (bytes, content_type).
 
-        Redirects are followed here, one hop at a time, so every hop is checked and pinned."""
-        headers = {"Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"}
-        if referer:
-            headers["Referer"] = referer
+        Redirects are followed here, one hop at a time, so every hop is checked and pinned.
+        accept: another kind of file (a web page). landed: a list that gets the address after all redirects."""
+        headers = {"Accept": accept or "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"}
         for _hop in range(6):
+            if referer:  # like a browser: another site only hears which site the picture was on, never the whole address
+                r0 = up.urlsplit(referer)
+                headers["Referer"] = referer if r0.netloc == up.urlsplit(url).netloc else f"{r0.scheme}://{r0.netloc.rpartition('@')[2]}/"
             async with self._sem(host_of(url)):
                 await self.check(url)  # inside the host limit: nothing can push the pin out before the request starts
                 r = await self.si.get(url, headers=headers, stream=True, allow_redirects=False)
@@ -177,6 +194,8 @@ class Net:
                             raise Refused(f"HTTP {r.status_code} without a target")
                         url = up.urljoin(url, loc)
                         continue
+                    if landed is not None:
+                        landed.append(url)
                     return await self._read(r, max_bytes)
                 finally:
                     await r.aclose()

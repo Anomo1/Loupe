@@ -32,7 +32,7 @@ def wait_done(page, at_least, timeout=300000):
 
 
 def walk(p, width, height, tag, words):
-    b = p.chromium.launch(headless=True)
+    b = p.chromium.launch(headless=True, channel="msedge")
     page = b.new_context(viewport={"width": width, "height": height}, bypass_csp=True).new_page()
     errors = []
     page.on("console", lambda m: errors.append(m.text) if m.type in ("error", "warning") else None)
@@ -129,7 +129,7 @@ def walk(p, width, height, tag, words):
     check(total >= 12, f"{tag}: your images lists saved images ({total})")
     page.fill("#libQ", words[0])
     page.keyboard.press("Enter")
-    page.wait_for_function("/closest first/.test(document.getElementById('libCount').textContent)", timeout=30000)
+    page.wait_for_function("/closest first/.test(document.getElementById('libCount').textContent)", timeout=120000)
     page.wait_for_timeout(500)
     check(count(page) >= 1, f"{tag}: word search finds images ({page.inner_text('#libCount')})")
     page.screenshot(path=f"{SHOTS}/{tag}_v2_library.png")

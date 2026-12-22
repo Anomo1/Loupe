@@ -5,8 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Loupe</title>
 <link rel="icon" href="/ui/loupe.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/ui/app.css">
-<script src="/ui/app.js" defer></script>
+<link rel="stylesheet" href="/ui/app.css?v=__V__">
+<script src="/ui/lang.js?v=__V__" defer></script>
+<script src="/ui/app.js?v=__V__" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to the search</a>
@@ -42,7 +43,7 @@
           </span>
           <span class="input-wrap" id="qWrap">
             <span class="i in-icon" data-i="search" aria-hidden="true"></span>
-            <input id="q" name="q" type="text" maxlength="200" placeholder="for example: rainy tokyo street at night" spellcheck="false" aria-describedby="qErr">
+            <input id="q" name="q" type="text" maxlength="200" placeholder="Words, or the address of a page with images" spellcheck="false" aria-describedby="qErr">
             <kbd class="kbd-hint" aria-hidden="true">/</kbd>
           </span>
           <textarea id="qMulti" hidden rows="4" maxlength="6000" spellcheck="false" aria-labelledby="qLabel" aria-describedby="qErr"
@@ -53,6 +54,7 @@
           <div class="count-row">
             <input id="count" name="count" type="number" inputmode="numeric" min="1" max="10000" step="1" value="50" aria-describedby="qErr">
             <div class="chips" role="group" aria-label="Quick counts">
+              <button type="button" class="chip" id="allBtn" aria-pressed="true" hidden>All of them</button>
               <button type="button" class="chip" data-count="25">25</button>
               <button type="button" class="chip" data-count="50">50</button>
               <button type="button" class="chip" data-count="100">100</button>
@@ -108,8 +110,15 @@
     <section class="view" id="homeView" aria-labelledby="homeH">
       <div class="home">
         <h1 id="homeH" class="h1">Find exactly the images you want</h1>
+        <section class="first" id="first" hidden aria-labelledby="firstH">
+          <h2 class="h4" id="firstH">Getting Loupe ready</h2>
+          <p class="muted small" id="firstTxt"></p>
+          <div class="progress" id="firstProg" role="progressbar" aria-label="Download" aria-valuemin="0" aria-valuemax="100"><span class="bar" id="firstBar"></span></div>
+          <p class="small nums" id="firstNums"></p>
+          <button class="btn ghost small" type="button" id="firstRetry" hidden><span class="i" data-i="redo"></span>Try again</button>
+        </section>
         <ol class="steps">
-          <li><b>Type a few words</b> and how many images you need.</li>
+          <li><b>Type a few words</b> in any language, or paste the address of a page.</li>
           <li><b>Optionally show examples</b> of what you mean, or what you don't.</li>
           <li><b>Press Find.</b> Loupe searches Pinterest, Tumblr, DeviantArt, Flickr, Imgur, the whole web and free photo sites, skips copies of images you already have, and fills a folder with exactly that many.</li>
         </ol>
@@ -122,6 +131,8 @@
       <header class="lib-head" id="libHead" hidden>
         <h1 class="h2">Your images</h1>
         <p class="muted small">Every image Loupe ever saved. Describe what you want to find, in your own words.</p>
+        <label class="check"><input type="checkbox" id="libPc">Also the pictures on this PC</label>
+        <p class="muted small nums" id="libPcTxt" aria-live="polite"></p>
         <span class="input-wrap lib-in">
           <span class="i in-icon" data-i="search" aria-hidden="true"></span>
           <input id="libQ" type="text" maxlength="200" placeholder="for example: red car in the rain" spellcheck="false" aria-label="Search your images">
@@ -132,6 +143,7 @@
         <div class="run-title">
           <h1 class="h2" id="runQ"></h1>
           <p class="run-msg" id="runMsg" aria-live="polite"></p>
+          <button class="btn ghost small" type="button" id="uncheckedBtn" hidden>Start without checking the topic</button>
         </div>
         <div class="run-actions" id="runActions"></div>
       </header>
@@ -152,6 +164,7 @@
         <div>
           <h2 class="h4">Every image it looked at</h2>
           <table class="ledger" id="ledger"><tbody></tbody></table>
+          <p class="muted small" id="english" hidden></p>
         </div>
         <div>
           <h2 class="h4">Sources</h2>
@@ -160,6 +173,7 @@
       </div>
       <div class="selbar" id="selbar" hidden>
         <span id="selCount"></span>
+        <button class="btn ghost small" type="button" id="selCopy" title="Copy the files, to paste them in a folder or a chat (Ctrl+C)"><span class="i" data-i="copy"></span>Copy files</button>
         <button class="btn ghost small" type="button" id="selZip"><span class="i" data-i="zip"></span>Zip to Downloads</button>
         <button class="btn ghost small" type="button" id="selRemove"><span class="i" data-i="trash"></span>Remove</button>
         <button class="btn ghost small" type="button" id="selClear">Clear selection</button>

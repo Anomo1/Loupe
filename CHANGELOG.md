@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.0 (2026-12-22)
+Loupe is now a normal program that anyone can install, in nine languages.
+- **One setup file** (61 MB): no Python, no administrator rights, no command window. Before, it needed Python and several gigabytes of PyTorch. Uninstall from Windows as usual.
+- **Any graphics card**: matching runs on NVIDIA, AMD and Intel (DirectML), and on the processor when there is none. At the first start Loupe checks that the graphics driver gives the right answer.
+- **First download halved** to 819 MB. It shows how far it is, goes on where it stopped, checks the files and has a second address.
+- **Nine languages**: English, Spanish, French, German, Dutch, Portuguese, Chinese, Japanese and Russian. It follows Windows, or choose one in Settings.
+- **Search in almost any language**: the matching model only knows English, so other words are translated for it (MyMemory, can be switched off).
+- **All images of a page**: type, paste or drop the address of a page, a board, a profile or a gallery in the search box. Sites that gallery-dl does not know are read directly, following "next page" links.
+- **Sign-ins for pages you add**: from Firefox or a cookies.txt file. Off by default.
+- **Find the pictures on your PC by describing them** in "Search your images". Off until you ask; nothing is sent.
+- **Copy files**: Ctrl+C on a selection puts the files on the clipboard.
+- A second try when a site or the line hiccups, and the checked preview is kept when the original is gone.
+- A message when there is a new version (once a day, can be switched off).
+- Loupe opens only once, fits small screens, remembers its size, and lights up in the taskbar when a search ends.
+- "Search again" brings back every setting of that search. Up, Down, Home and End move through the images.
+- Works behind a proxy that is set in Windows.
+- Needs far less memory: about 2 GB instead of up to 4 GB.
+- Fixed: Wikimedia changed the picture sizes it allows, so previews and large pictures from Commons failed; a site that is too busy (Openverse and Wikimedia now and then) was shown as "no results".
+- Fixed: "Show" after saving a link list did nothing; two Ctrl+clicks on images could open the magnifier of Edge; long searches finished with sources that still said "paused".
+
 ## 0.3.0 (2026-12-18)
 First public release.
 - Image boards: type the address of any board that runs Danbooru, Gelbooru or Moebooru (thousands of art and anime boards) and Loupe finds out which engine it runs and searches it. Yande.re and Konachan are built in. Requests to boards you name are checked like image downloads (no private addresses, every redirect checked).

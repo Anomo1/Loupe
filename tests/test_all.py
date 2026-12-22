@@ -59,7 +59,15 @@ check(E.url_key("https://x.com/img.php?id=5") != E.url_key("https://x.com/img.ph
 check(E.url_key("https://x.com/a.jpg?w=100&id=5") == E.url_key("https://x.com/a.jpg?id=5&width=900"), "size params dropped, order ignored")
 check(E.url_key("https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/F.jpg/2560px-F.jpg") == E.url_key("https://upload.wikimedia.org/wikipedia/commons/a/ab/F.jpg"), "wikimedia thumb = original")
 check(E.url_key("https://64.media.tumblr.com/aa/bb/s640x960/cc.jpg") == E.url_key("https://64.media.tumblr.com/aa/bb/s2048x3072/cc.jpg"), "tumblr sizes share a key")
-check(E.wikimedia_thumb("https://upload.wikimedia.org/wikipedia/commons/7/7f/A_b.jpg") == "https://upload.wikimedia.org/wikipedia/commons/thumb/7/7f/A_b.jpg/2560px-A_b.jpg", "wikimedia thumb address")
+check(E.wikimedia_thumb("https://upload.wikimedia.org/wikipedia/commons/7/7f/A_b.jpg") == "https://upload.wikimedia.org/wikipedia/commons/thumb/7/7f/A_b.jpg/3840px-A_b.jpg", "wikimedia thumb address")
+check(E.url_key("https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ab/F.jpg/3840px-F.jpg?utm_source=x") == E.url_key("https://upload.wikimedia.org/wikipedia/commons/a/ab/F.jpg"), "the new Wikimedia addresses too")
+for code, want in ((429, True), (503, True), (403, False), (200, False)):
+    try:
+        S._json(__import__("types").SimpleNamespace(status_code=code, json=lambda: {"detail": "throttled"}), "Openverse")
+        said = False
+    except S.SourceError as e:
+        said = "too busy" in str(e)
+    check(said == want, f"a busy site is not the same as no results ({code})")
 check(E.wikimedia_thumb("https://example.com/a.jpg") is None, "no thumb for other sites")
 check(E.safe_name('a<b>:"c"/d\\e|f?g*') == "a b c d e f g", "illegal characters removed")
 check(E.safe_name("con") == "_con" and E.safe_name("") == "images", "reserved and empty names")
@@ -199,7 +207,7 @@ PC = os.path.join(TMP, "pc")
 os.makedirs(PC)
 with open(os.path.join(PC, "already.png"), "wb") as f:
     f.write(BYTES["http://fake.test/u5.png"])                                                     # already on the PC
-store.set_settings({"out_dir": OUT, "pc_folders": [PC], "workers": 1})
+store.set_settings({"out_dir": OUT, "pc_folders": [PC], "workers": 1, "translate": False})
 index = LocalIndex(store)
 index.start([PC])
 index._thread.join(30)
@@ -617,6 +625,304 @@ with TestClient(app, base_url="http://127.0.0.1:8765") as c:
     a2 = {i["id"] for i in c.get("/api/library?q=forest", headers=H).json()["items"]}
     check(a1 == {L[0], L[1]} and a2 == {L[1], L[2]}, f"library search sees changes with the same count ({a1} -> {a2})")
     ctx.clip = None
+
+# ---------------------------------------------------------------- 0.4: words in every language
+from loupe import ai as AI, english as EN, pages as PG, tokens as TK  # noqa: E402
+
+check([EN.language(t, "en") for t in ("猫と月", "红色汽车", "красная машина", "червоний їжак", "سيارة", "coche rojo")] == ["ja", "zh-CN", "ru", "uk", "ar", "autodetect"], "language read from the letters")
+check(EN.language("coche rojo", "es-MX") == "es" and EN.language("coche rojo", "ru") == "autodetect", "otherwise the language Loupe is shown in")
+check(EN.readings("猫", "cat") == ["cat"] and EN.readings("gato", "cat") == ["gato", "cat"] and EN.readings("cat", "") == ["cat"], "which wordings are tried")
+check([EN.clean("gato", a) for a in ("cat.", "gato", "<b>a cat</b>", "MYMEMORY WARNING: YOU USED ALL", "猫猫猫", None)] == ["cat", "", "a cat", "", "", ""], "no use for warnings and echoes")
+
+
+class FakeNet:
+    def __init__(self, answer):
+        self.answer, self.asked = answer, []
+
+    async def get(self, url, **k):
+        self.asked.append(k.get("params"))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return SimpleNamespace(json=lambda: self.answer)
+store.set_settings({"translate": True})
+fn = FakeNet({"responseStatus": 200, "responseData": {"translatedText": "Rainy Tokyo street"}})
+ask = lambda net, t: loop.run_until_complete(EN.english(net, store, t, "en"))  # noqa: E731
+check(ask(fn, "雨の東京") == "Rainy Tokyo street" and ask(fn, "雨の東京") == "Rainy Tokyo street" and len(fn.asked) == 1, "translated once, then remembered")
+check(set(fn.asked[0]) == {"q", "langpair"}, "only the words are sent")
+echo = FakeNet({"responseStatus": 200, "responseData": {"translatedText": "고양이"}, "matches": [{"translation": "고양이"}, {"translation": "Kitties"}]})
+check(ask(echo, "고양이") == "Kitties", "an echo gives way to the next answer")
+over = FakeNet({"responseStatus": 429, "responseData": {"translatedText": "MYMEMORY WARNING"}})
+check(ask(over, "山") == "" and ask(over, "山") == "" and len(over.asked) == 2, "a used up day is not remembered as an answer")
+check(ask(FakeNet(OSError("offline")), "川") == "", "no line: the search goes on with the words as they are")
+store.set_settings({"translate": False})
+quiet = FakeNet({"responseStatus": 200, "responseData": {"translatedText": "x"}})
+check(ask(quiet, "海") == "" and not quiet.asked, "switched off: nothing is sent")
+fj = FakeClip({"cat": unit(1), "猫": unit(0, 0, 0, 0, 1)})
+check(Judge(fj, "猫", english="cat").judge(unit(1))[0] and not Judge(fj, "猫").judge(unit(1))[0], "the English reading makes the judge see it")
+
+known_words = SimpleNamespace(_word=lambda w: [1] if w in ("red", "car") else [1, 2])
+store.set_settings({"translate": True})
+q1, q2 = FakeNet({"responseStatus": 200, "responseData": {"translatedText": "red car"}}), FakeNet({"responseStatus": 200, "responseData": {"translatedText": "red car"}})
+check(loop.run_until_complete(EN.english(q1, store, "red car", "en", tokens=known_words)) == "" and not q1.asked, "words the model knows never leave the PC")
+check(loop.run_until_complete(EN.english(q2, store, "coche rojo", "en", tokens=known_words)) == "red car", "words it does not know are translated")
+q3 = FakeNet({"responseStatus": "403", "responseDetails": "PLEASE SELECT TWO DISTINCT LANGUAGES"})
+check(loop.run_until_complete(EN.english(q3, store, "red car", "de", tokens=known_words)) == "" and q3.asked[0]["langpair"] == "autodetect|en", "English words on a German Windows stay as they are")
+loop.run_until_complete(EN.english(q3, store, "rotes haus", "de", tokens=known_words))
+check(q3.asked[1]["langpair"] == "de|en", "German words are read as German")
+store.set_settings({"translate": False})
+
+
+class Answer:
+    status_code = 200
+
+    def __init__(self, to=""):
+        self.headers = {"location": to, "content-type": "image/png"}
+        self.status_code = 302 if to else 200
+
+    async def aiter_content(self):
+        yield b"x"
+
+    async def aclose(self):
+        pass
+
+
+async def referers():
+    sent = []
+    net = N.Net.__new__(N.Net)
+    net._hosts = {}
+
+    async def get(url, headers=None, **k):
+        sent.append((url, headers.get("Referer")))
+        return Answer("https://cdn.other.example/b.png" if url.endswith("a.png") else "")
+
+    async def fine(url):
+        return None
+    net.si, net.check, net._sem = SimpleNamespace(get=get), fine, lambda h: asyncio.Semaphore(1)
+    await ORIG_FETCH(net, "https://site.example/a.png", "https://site.example/album?key=SECRET")
+    return sent
+check([r for _, r in loop.run_until_complete(referers())] == ["https://site.example/album?key=SECRET", "https://site.example/"], "another site never hears the address of the page")
+
+# ---------------------------------------------------------------- 0.4: pictures of any page
+HTML = """<html><head><title>My  page</title><meta property="og:image" content="/cover.jpg"><link rel="next" href="?page=2"></head><body>
+<a href="big/one.jpg"><img src="small/one.jpg" alt="One"></a><img srcset="a-300.jpg 300w, a-1200.jpg 1200w" src="a-300.jpg" alt="A">
+<img src="data:image/gif;base64,R0" data-src="lazy.webp"><img src="clip.mp4"><div style="background-image:url('bg.png')"></div>
+<script>var x={"u":"https:\\/\\/cdn.example.com\\/deep.jpg?w=1\\u0026h=2"}</script></body></html>"""
+got, title, nxt = PG.pictures(HTML, "https://site.example/p/")
+urls = [g["url"] for g in got]
+check(title == "My page" and nxt == "https://site.example/p/?page=2", f"title and next page ({title!r}, {nxt})")
+check(set(urls) == {"https://site.example/cover.jpg", "https://site.example/p/big/one.jpg", "https://site.example/p/a-1200.jpg", "https://site.example/p/lazy.webp", "https://site.example/p/bg.png",
+                    "https://cdn.example.com/deep.jpg?w=1&h=2"}, f"the big ones, once each ({urls})")
+t0 = time.time()
+many = PG.pictures("".join(f'<img src="/{i}.jpg" alt="a">' for i in range(60000)), "https://s.example/")[0]
+check(len(many) == 20000, f"a page without end is cut off ({len(many)}, {time.time() - t0:.1f} s)")
+check(PG.biggest("a.jpg 1x, b.jpg 2x") == "b.jpg" and PG.biggest("") == "" and PG.biggest("x,y.jpg 10w, z.jpg 5w") == "x,y.jpg", "largest of a srcset")
+SITE = {"https://s.example/1": ('<img src="/a.jpg"><a rel="next" href="/2">n</a>', "text/html"), "https://s.example/2": ('<img src="/b.jpg"><a rel="next" href="https://other.example/3">n</a>', "text/html"),
+        "https://s.example/loop": ('<img src="/c.jpg"><a rel="next" href="/loop">n</a>', "text/html"), "https://s.example/x.jpg": ("", "image/jpeg")}
+
+
+class PageNet:
+    async def fetch_image(self, url, referer=None, max_bytes=0, accept=None, landed=None):
+        landed.append(url)
+        return SITE[url][0].encode(), SITE[url][1]
+
+
+async def read_all(u):
+    return [c for page in [p async for p in PG.read(PageNet(), u, lambda *a: a[0])] for c in page]
+check(loop.run_until_complete(read_all("https://s.example/1")) == ["https://s.example/a.jpg", "https://s.example/b.jpg"], "follows the next page, not to another site")
+check(loop.run_until_complete(read_all("https://s.example/loop")) == ["https://s.example/c.jpg"], "a page that is its own next page ends")
+check(loop.run_until_complete(read_all("https://s.example/x.jpg")) == ["https://s.example/x.jpg"], "the address of one picture")
+
+o = E.clean_opts({"query": "https://x.com/board", "all": True, "sources": ["fake"]}, settings)
+check(o["all"] and o["pages"] == ["https://x.com/board"] and not o["query"] and not o["sources"], f"an address instead of words takes that page ({o['pages']}, {o['sources']})")
+
+
+async def fake_gallery(net, url, opts):
+    yield [S.Candidate(url=f"http://fake.test/u{i}.png", source="page", page=url) for i in range(10, 16)] + [
+        S.Candidate(url="http://fake.test/gone.png", source="page", page=url, extra={"fallback": "http://fake.test/u20.png"}),
+        S.Candidate(url="http://hiccup.test/a.png", source="page", page=url)]
+S.gallery = fake_gallery
+TRIES = []
+_f2 = N.Net.fetch_image
+
+
+async def hiccup(self, url, referer=None, max_bytes=N.MAX_BYTES):
+    if "hiccup" in url:
+        TRIES.append(url)
+        if len(TRIES) == 1:
+            raise N.Refused("HTTP 503")
+        return BYTES["http://fake.test/u21.png"], "image/png"
+    return await _f2(self, url, referer, max_bytes)
+N.Net.fetch_image = hiccup
+_check = N.Net.check
+
+
+async def known(self, url):  # these addresses do not exist, so there is nothing to look up
+    return None
+N.Net.check = known
+reset()
+_, ridP, vp = loop.run_until_complete(run_one(5, {"query": "https://fake.test/board", "all": True, "sources": []}))
+check(vp["state"] == "done" and vp["saved"] == 8 and vp["message"] == "Saved all 8 images of this page.", f"all of a page, more than the number asked ({vp['saved']}, {vp['message']})")
+check(len(TRIES) == 2, "a hiccup of the site gets a second try")
+check("fake.test" in vp["label"], f"a page is called by its address in the list ({vp['label']})")
+N.Net.fetch_image, N.Net.check = _f2, _check
+
+# ---------------------------------------------------------------- 0.4: the model download: goes on, checks, second address
+import hashlib  # noqa: E402
+import http.server  # noqa: E402
+import threading  # noqa: E402
+
+DATA_F, ASKED = os.urandom(900_000), []
+
+
+class Host(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        ASKED.append((self.path, self.headers.get("Range")))
+        k = int((self.headers.get("Range") or "bytes=0-")[6:-1])
+        if self.path.startswith("/dead/"):
+            self.send_error(503)
+            return
+        part = DATA_F[k:] if not self.path.startswith("/bad/") else bytes(len(DATA_F) - k)
+        if self.path.startswith("/cut/") and k == 0:
+            part = part[:400_000]
+        self.send_response(206 if k else 200)
+        self.end_headers()
+        self.wfile.write(part)
+
+    def log_message(self, *a):
+        pass
+web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Host)
+threading.Thread(target=web.serve_forever, daemon=True).start()
+base = f"http://127.0.0.1:{web.server_port}"
+keep = AI.FILES, AI.LOCAL, AI.TOTAL, AI.time.sleep, AI.urllib.request.urlopen
+AI.FILES, AI.TOTAL = {"onnx/m.bin": (len(DATA_F), hashlib.sha256(DATA_F).hexdigest())}, len(DATA_F)
+AI.time = SimpleNamespace(sleep=lambda s: None, monotonic=time.monotonic)
+AI.print = lambda *a, **k: None
+
+
+def fetch(hosts, name):
+    AI.LOCAL = Path(TMP) / name
+    ASKED.clear()
+    seen = []
+    try:
+        ok = AI.fetch_model(lambda d, t: seen.append(d), hosts=[f"{base}/{h}/" for h in hosts], tries=4)
+    except Exception as e:
+        ok = type(e).__name__
+    return ok, not AI.missing(), seen
+ok, whole, seen = fetch(["cut"], "m1")
+check(ok is True and whole and ASKED[1][1] == "bytes=400000-" and seen[-1] == len(DATA_F), f"a cut download goes on where it stopped ({ASKED})")
+ok, whole, _ = fetch(["dead", "ok"], "m2")
+check(ok is True and whole and len(ASKED) == 2, f"the second address takes over ({ASKED})")
+ok, whole, _ = fetch(["bad"], "m3")
+check(ok == "ValueError" and not whole and not list((Path(TMP) / "m3").rglob("m.bin")), f"a wrong file is never used ({ok})")
+ok, whole, _ = fetch(["bad", "ok"], "m4")
+check(ok is True and whole, "after a damaged file the other address is asked")
+AI.FILES, AI.LOCAL, AI.TOTAL, AI.time = keep[0], keep[1], keep[2], time
+del AI.print
+web.shutdown()
+web.server_close()
+
+# ---------------------------------------------------------------- 0.4: finding PC pictures by describing them
+from loupe.localindex import PcWords  # noqa: E402
+
+pcs = SimpleNamespace(ready=True, status="ready", image_emb=lambda ims: np.stack([unit(1)] * len(ims)), text_emb=lambda ts: np.stack([unit(1)] * len(ts)))
+with open(os.path.join(PC, "broken.png"), "wb") as f:
+    f.write(b"no picture")
+pw = PcWords(store, pcs, index)
+pw.start()
+pw._thread.join(30) if pw._thread else None
+rows = store.q("select path, w, emb from pcwords")
+check(pw.state["status"] == "ready" and [r["w"] for r in rows if r["emb"] and "already" in r["path"]] == [800] and [r["emb"] for r in rows if "broken" in r["path"]] in ([], [None]), f"the PC pictures are read once ({pw.state}, {len(rows)})")
+ctx.clip, ctx.pcwords = pcs, pw
+
+
+def finish():
+    t1 = time.time()
+    while pw._thread and time.time() - t1 < 30:
+        time.sleep(.02)
+slow = threading.Event()
+quick, pcs.image_emb = pcs.image_emb, lambda ims: (slow.wait(20), np.stack([unit(1)] * len(ims)))[1]
+store.x("delete from pcwords")
+pw.start()
+time.sleep(.3)
+with open(os.path.join(PC, "later.png"), "wb") as f:
+    f.write(png(4242))
+index.start([PC])
+index._thread.join(30)
+pw.start()  # while it is still reading
+slow.set()
+finish()
+pcs.image_emb = quick
+check(any("later" in r["path"] and r["emb"] for r in store.q("select path, emb from pcwords")), "a folder that is added while it reads is read too")
+slow.clear()
+store.x("delete from pcwords")
+pw.start(); pw.stop(); pw.start(); finish()
+check(pw.state["status"] == "ready" and store.q("select count(*) as n from pcwords")[0]["n"] > 1, f"off and on again goes on ({pw.state})")
+os.remove(os.path.join(PC, "later.png"))
+store.set_settings({"pc_words": True})
+with TestClient(app, base_url="http://127.0.0.1:8765") as c:
+    r = c.get("/api/library?q=forest", headers=H).json()
+    mine = [i for i in r["items"] if i["id"] < 0]
+    check(len(mine) == 1, f"a PC picture is found by its words ({len(mine)})")
+    pid = mine[0]["id"] if mine else -1
+    check(c.get(f"/api/pcthumb/{-pid}?t=tok").status_code == 200, "its small picture")
+    before = os.listdir(PC)
+    r = c.post("/api/images/remove", headers=H, json={"ids": [pid]})
+    check(os.listdir(PC) == before, f"a picture of the PC can never be removed ({r.status_code})")
+    # settings
+    good = c.post("/api/settings", headers=H, json={"lang": "ja", "translate": False, "updates": False}).json()
+    check(good["lang"] == "ja" and good["translate"] is False, "language and translation are kept")
+    page = c.get("/?t=tok").text
+    check('lang="ja"' in page, "the page is in that language")
+    check(c.post("/api/settings", headers=H, json={"signin": os.path.join(TMP, "none.txt")}).status_code == 400, "a cookies file that is not there is refused")
+    check(c.post("/api/settings", headers=H, json={"signin": "firefox"}).json()["signin"] == "firefox", "the sign-in of Firefox")
+    c.post("/api/settings", headers=H, json={"lang": "", "signin": ""})
+    check(c.post("/api/images/copy-files", headers=H, json={"ids": [999999]}).status_code == 404, "copy of files that are gone")
+check(S.signin_args("firefox") == ["--cookies-from-browser", "firefox"] and S.signin_args("") == [] and S.signin_args(r"C:\nowhere.txt") == [], "sign-in arguments")
+
+# ---------------------------------------------------------------- 0.4: the languages of the window
+UI = Path(__file__).resolve().parent.parent / "loupe" / "ui"
+lines = [x for x in (UI / "lang.js").read_text(encoding="utf-8").split("String.raw`")[1].split("`;")[0].splitlines() if x]
+odd = [x[:50] for x in lines if x.count("\u00a6") != 8 or any(not p.strip() for p in x.split("\u00a6"))]
+check(len(lines) > 380 and not odd, f"every text has nine languages ({odd[:3]})")
+check(len({x.split(chr(0xa6))[0] for x in lines}) == len(lines), "no text twice")
+
+# ---------------------------------------------------------------- 0.4: a list made by 0.3 opens
+import sqlite3  # noqa: E402
+
+OLD = """create table runs(id integer primary key, query text, opts text, folder text, state text, target int, created real, finished real, ledger text, sources text);
+create table images(id integer primary key, run_id int, path text, sha text, phash int, w int, h int, bytes int, source text, url text, ukey text, page text, title text, license text, author text,
+  score real, emb blob, created real, removed int default 0);
+create table localfiles(path text primary key, size int, mtime real, sha text, phash int);
+create table settings(k text primary key, v text);
+insert into runs(id, query, opts, folder, state, target, created, ledger, sources) values(1, 'old words', '{"query": "old words"}', 'C:/x', 'running', 5, 1, '{}', '[]');
+insert into images(run_id, path, sha) values(1, 'C:/x/1.jpg', 'abc');
+insert into settings values('workers', '12');"""
+oldf = os.path.join(TMP, "old.db")
+db = sqlite3.connect(oldf)
+db.executescript(OLD)
+db.close()
+so = Store(oldf)
+so.mark_interrupted()
+check(so.run(1)["state"] == "interrupted" and so.settings()["workers"] == 12 and so.settings()["translate"] is True and "abc" in so.history(None)["shas"], "searches, settings and history of 0.3 are still there")
+so.db.close()
+
+
+
+from loupe.ai import Clip as RealClip  # noqa: E402
+real = RealClip()
+check(real._lock is real._tlock, "words and pictures never use the graphics card at the same moment")
+
+
+async def first_news():
+    class Page:
+        async def is_disconnected(self):
+            return False
+    r = await next(x for x in app.routes if getattr(x, "path", "") == "/api/events").endpoint(Page())
+    out = [await r.body_iterator.__anext__() for _ in range(5)]
+    await r.body_iterator.aclose()
+    return "".join(out)
+got = asyncio.run(first_news())
+check(all(f"event: {x}\n" in got for x in ("clip", "pcwords", "index", "searxng")), f"a page that starts to listen hears how things are now ({got[:200]})")
 
 check(not NETWORK_CALLS, f"no network calls: {NETWORK_CALLS[:3]}")
 loop.close()

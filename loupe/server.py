@@ -9,22 +9,26 @@ import shutil
 import subprocess
 import tempfile
 import time
+import webbrowser
 import zipfile
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 
 from . import __version__, imaging
 from . import sources as S
-from .engine import BUCKETS, clean_opts, safe_name
-from .store import DATA, DEFAULTS
+from .engine import BUCKETS, clean_opts, label_of, safe_name
+from .english import readings
+from .store import DATA, DEFAULTS, DOWNLOADS
 
 UI = Path(__file__).resolve().parent / "ui"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-DOWNLOADS = Path.home() / "Downloads"
+REPO = "Anomo1/Loupe"
+LANGS = ("", "en", "es", "fr", "de", "nl", "pt", "zh", "ja", "ru")
 MAX_UPLOAD = 40 * 1024 * 1024
 
 
@@ -38,11 +42,17 @@ def _unique(path):
             return p
     raise OSError("no free file name")
 
+
+def newer(tag, mine):
+    """Is this version number higher than ours?"""
+    nums = lambda s: [int(x) for x in re.findall(r"\d+", s)[:3]]  # noqa: E731
+    return bool(nums(tag)) and nums(tag) > nums(mine)
+
+
 def csv_cell(v):
     """Spreadsheets run a cell that starts with = + - @ (or a tab or CR) as a formula: a quote makes it plain text."""
     v = "" if v is None else str(v)
     return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
-
 
 
 def create_app(ctx):
@@ -54,12 +64,34 @@ def create_app(ctx):
         eng.bind(asyncio.get_running_loop())
         if getattr(ctx, "on_start", None):
             ctx.on_start()
+        looking = asyncio.ensure_future(look_for_update())
         yield
+        looking.cancel()
         await eng.stop_all()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     proxy_cache = OrderedDict()
     trash = DATA / "trash"
+
+    news = {"version": "", "url": ""}
+
+    async def look_for_update():
+        """Once a day: is there a newer version? Only GitHub is asked, and only for the number."""
+        while getattr(ctx, "updates", False):
+            try:
+                if store.settings().get("updates", True):
+                    last = store.note("update") or {}
+                    if time.time() - last.get("at", 0) > 86400:
+                        r = await eng.net.get(f"https://api.github.com/repos/{REPO}/releases/latest", tries=1, headers={"Accept": "application/vnd.github+json"})
+                        tag = str(r.json().get("tag_name") or "") if r.status_code == 200 else ""
+                        last = {"at": time.time(), "tag": tag if re.fullmatch(r"v?[\d.]{1,20}", tag) else ""}
+                        store.set_note("update", last)
+                    if newer(last.get("tag", ""), __version__):
+                        news.update(version=last["tag"].lstrip("v"), url=f"https://github.com/{REPO}/releases/latest")
+                        eng.emit("update", news)
+            except Exception as e:
+                eng.log(f"update check: {type(e).__name__}")
+            await asyncio.sleep(3 * 3600)
 
     def allowed_host(h):
         return h in (f"127.0.0.1:{ctx.port}", f"localhost:{ctx.port}")
@@ -92,8 +124,21 @@ def create_app(ctx):
         except ValueError:
             raise HTTPException(400, "Not JSON")
 
+    def pc_row(iid):
+        """A picture of the PC index. It has a negative number, so it can never be mistaken for one Loupe saved (and never be removed)."""
+        r = store.q("select l.rowid as id, l.path, l.size as bytes, l.mtime as created, p.w, p.h, p.emb from localfiles l left join pcwords p on p.path=l.path "
+                    "where l.rowid=?", (-iid,))
+        if not r:
+            return None
+        d = dict(r[0], id=iid, source="This PC", removed=0, title="", url="", page="", license="", author="", score=None, look=None, run_id=0)
+        try:
+            d["path"] = os.path.realpath(d["path"])  # the index keeps small letters
+        except OSError:
+            pass
+        return d if os.path.isfile(d["path"]) else None
+
     def img_row(iid):
-        r = store.image(int(iid))
+        r = store.image(int(iid)) if int(iid) > 0 else pc_row(int(iid))
         if not r:
             raise HTTPException(404, "No such image")
         return r
@@ -102,7 +147,9 @@ def create_app(ctx):
     @app.get("/")
     async def index():
         html = (UI / "index.html").read_text(encoding="utf-8")
-        return HTMLResponse(html.replace("__VERSION__", __version__))
+        lang = store.settings().get("lang") or eng.own_language
+        lang = lang if lang in LANGS and lang else "en"
+        return HTMLResponse(html.replace('<html lang="en">', f'<html lang="{lang}">').replace("__V__", __version__))
 
     @app.get("/ui/{name}")
     async def ui_file(name: str):
@@ -113,27 +160,38 @@ def create_app(ctx):
             raise HTTPException(404)
         return FileResponse(p, headers={"Cache-Control": "no-cache"})
 
+    def ids_of(b, limit=5000):
+        return [int(i) for i in (b.get("ids") or [])[:limit] if re.fullmatch(r"-?\d{1,18}", str(i))]
+
     def runs_list():
         out = []
         for r in store.runs():
             if r["state"] == "hidden":
                 continue
             live = eng.get(r["id"])
-            out.append({"id": r["id"], "query": r["query"], "state": live.state if live else r["state"],
+            out.append({"id": r["id"], "query": label_of(r["opts"]) if not r["query"] else r["query"], "all": bool((live.opts if live else r["opts"]).get("all")), "state": live.state if live else r["state"],
                         "target": live.target if live else r["target"], "saved": live.saved if live else r["saved"],
                         "cover": r["cover"], "created": r["created"], "mode": r["opts"].get("mode", "fast"),
                         "folder": r["folder"]})
         return out
+
+    def parts():
+        """How the parts that work in the background are doing right now."""
+        return {
+            "clip": ctx.clip.view() if hasattr(ctx.clip, "view") else {"status": ctx.clip.status if ctx.clip else "off", "detail": "", "done": 0, "total": 0},
+            "pcwords": dict(ctx.pcwords.state) if getattr(ctx, "pcwords", None) else {"status": "off", "done": 0, "total": 0},
+            "index": dict(ctx.index.state) if ctx.index else {"status": "off"},
+        }
 
     @app.get("/api/state")
     async def state():
         s = store.settings()
         return {
             "version": __version__, "settings": s, "defaults": DEFAULTS, "buckets": BUCKETS,
-            "sources": [{"key": k, "label": v[0], "group": v[1], "default": v[2]} for k, v in S.SOURCES.items()],
+            "sources": [{"key": k, "label": v[0], "group": v[1], "default": v[2]} for k, v in S.SOURCES.items()
+                        if k != "searxng" or (ctx.searx and ctx.searx.status != "absent")],
             "runs": runs_list(),
-            "clip": {"status": ctx.clip.status if ctx.clip else "off", "detail": ctx.clip.detail if ctx.clip else ""},
-            "index": dict(ctx.index.state) if ctx.index else {"status": "off"},
+            **parts(), "update": news, "language": eng.own_language,
             "searxng": ctx.searx.status if ctx.searx else "absent",
             "can_pick_folder": bool(getattr(ctx, "pick_folder", None)),
             "downloads": str(DOWNLOADS),
@@ -174,14 +232,42 @@ def create_app(ctx):
             elif k == "save_format":
                 if v not in ("original", "jpg", "png", "webp"):
                     raise HTTPException(400, "Save as must be original, jpg, png or webp.")
-            elif k in ("safe", "write_info", "start_searxng"):
+            elif k == "lang":
+                if v not in LANGS:
+                    raise HTTPException(400, "Unknown language.")
+            elif k == "signin":
+                v = str(v or "").strip().strip('"')
+                if v and v != "firefox" and not (os.path.isabs(v) and os.path.isfile(v)):
+                    raise HTTPException(400, "That cookies.txt file was not found.")
+            elif isinstance(DEFAULTS[k], bool):
                 v = bool(v)
             clean[k] = v
         old = store.settings()
         store.set_settings(clean)
         if "pc_folders" in clean and clean["pc_folders"] != old.get("pc_folders") and ctx.index:
             ctx.index.start(clean["pc_folders"])
+        if getattr(ctx, "pcwords", None) and ("pc_words" in clean or "pc_folders" in clean):
+            ctx.pcwords.start() if store.settings()["pc_words"] else ctx.pcwords.stop()
         return store.settings()
+
+    @app.post("/api/model/start")
+    async def model_start():
+        """Try the matching model again (after a failed download)."""
+        if ctx.clip:
+            ctx.clip.start()
+        return {"ok": True}
+
+    @app.post("/api/update/open")
+    async def update_open():
+        if news["url"]:
+            await asyncio.to_thread(webbrowser.open, news["url"])
+        return {"ok": bool(news["url"])}
+
+    @app.post("/api/pick-file")
+    async def pick_file():
+        if not getattr(ctx, "pick_file", None):
+            raise HTTPException(400, "Type the file path instead.")
+        return {"path": await asyncio.to_thread(ctx.pick_file)}
 
     @app.post("/api/pick-folder")
     async def pick_folder():
@@ -198,6 +284,8 @@ def create_app(ctx):
         async def gen():
             try:
                 yield "retry: 1500\n\n"
+                for kind, data in {**parts(), "searxng": {"status": ctx.searx.status if ctx.searx else "absent"}}.items():  # what changed before this page listened
+                    yield f"event: {kind}\ndata: {json.dumps(data)}\n\n"
                 while True:
                     if await request.is_disconnected():
                         break
@@ -243,7 +331,11 @@ def create_app(ctx):
         b = await body(request)
         try:
             if b.get("image_id"):
-                return await eng.add_ref_image(int(b["image_id"]))
+                iid = int(b["image_id"])
+                if iid < 0:
+                    r = img_row(iid)
+                    return await eng.add_ref_file(r["path"], r["emb"])
+                return await eng.add_ref_image(iid)
             url = str(b.get("url") or "").strip()
             if not re.match(r"^https?://", url):
                 raise HTTPException(400, "Paste a web address of an image (starting with http).")
@@ -319,6 +411,8 @@ def create_app(ctx):
             run.resume()
         elif action == "stop" and run:
             await run.stop()
+        elif action == "unchecked" and run:
+            run.unchecked = True
         elif action == "continue":
             try:
                 return await eng.cont(rid)
@@ -330,7 +424,7 @@ def create_app(ctx):
 
     @app.post("/api/runs/{rid}/{action}")
     async def run_action(rid: int, action: str, request: Request):
-        if action in ("pause", "resume", "stop", "continue"):
+        if action in ("pause", "resume", "stop", "continue", "unchecked"):
             return await control(rid, action)
         if action == "more":
             b = await body(request)
@@ -485,9 +579,30 @@ def create_app(ctx):
             raise HTTPException(404)
         return FileResponse(p, media_type="image/webp", headers={"Cache-Control": "private, max-age=86400"})
 
+    pc_thumbs = OrderedDict()
+
+    @app.get("/api/pcthumb/{iid}")
+    async def pcthumb(iid: int):
+        if iid not in pc_thumbs:
+            r = img_row(-abs(iid))
+
+            def work():
+                with imaging.Image.open(r["path"]) as im:
+                    if im.width * im.height > imaging.MAX_PIXELS:
+                        raise ValueError("too large")
+                    im.draft("RGB", (840, 840))
+                    return imaging.thumb_bytes(imaging.upright(im, flat=True)[0])
+            try:
+                pc_thumbs[iid] = await asyncio.to_thread(work)
+            except Exception:
+                raise HTTPException(404, "That picture cannot be shown.")
+            while len(pc_thumbs) > 800:
+                pc_thumbs.popitem(last=False)
+        return Response(pc_thumbs[iid], media_type="image/webp", headers={"Cache-Control": "private, max-age=3600"})
+
     @app.post("/api/images/remove")
     async def remove(request: Request):
-        ids = [int(i) for i in (await body(request)).get("ids") or [] if str(i).isdigit()][:5000]
+        ids = [i for i in ids_of(await body(request)) if i > 0]
         trash.mkdir(parents=True, exist_ok=True)
         done = []
         for iid in ids:
@@ -514,7 +629,7 @@ def create_app(ctx):
 
     @app.post("/api/images/restore")
     async def restore(request: Request):
-        ids = [int(i) for i in (await body(request)).get("ids") or [] if str(i).isdigit()][:5000]
+        ids = [i for i in ids_of(await body(request)) if i > 0]
         done = []
         for iid in ids:
             r = store.image(iid)
@@ -544,9 +659,35 @@ def create_app(ctx):
     @app.post("/api/images/zip")
     async def zip_sel(request: Request):
         b = await body(request)
-        ims = [store.image(int(i)) for i in (b.get("ids") or [])[:5000] if str(i).isdigit()]
+        ims = [store.image(i) if i > 0 else pc_row(i) for i in ids_of(b)]
         ims = [i for i in ims if i and not i["removed"]]
         return await zip_images(ims, b.get("name") or "selection")
+
+    @app.post("/api/images/copy-files")
+    async def copy_files(request: Request):
+        """Puts the files themselves on the clipboard: paste them in a folder, a chat or a mail."""
+        rows = [store.image(i) if i > 0 else pc_row(i) for i in ids_of(await body(request))]
+        files = [r["path"] for r in rows if r and not r["removed"] and os.path.isfile(r["path"])]
+        if not files:
+            raise HTTPException(404, "The files are not there any more.")
+
+        def work():
+            fd, tmp = tempfile.mkstemp(suffix=".txt", prefix="loupe_files_")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(files))
+            try:
+                ps = "Set-Clipboard -LiteralPath (Get-Content -LiteralPath $env:LOUPE_LIST -Encoding UTF8)"
+                p = subprocess.run(["powershell", "-NoProfile", "-STA", "-NonInteractive", "-Command", ps], env=dict(os.environ, LOUPE_LIST=tmp),
+                                   capture_output=True, timeout=60, creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
+                if p.returncode or p.stderr.strip():
+                    raise RuntimeError(p.stderr.decode(errors="ignore")[:200])
+            finally:
+                os.remove(tmp)
+        try:
+            await asyncio.to_thread(work)
+        except Exception as e:
+            raise HTTPException(500, f"Could not copy: {str(e)[:120]}")
+        return {"count": len(files)}
 
     @app.post("/api/images/{iid}/reveal")
     async def reveal(iid: int):
@@ -559,9 +700,9 @@ def create_app(ctx):
     @app.post("/api/reveal-file")
     async def reveal_file(request: Request):
         p = str((await body(request)).get("path") or "")
-        # Only files Loupe wrote itself: zips in Downloads.
-        if not (os.path.dirname(os.path.normcase(p)) == os.path.normcase(str(DOWNLOADS)) and p.endswith(".zip") and os.path.isfile(p)):
-            raise HTTPException(400, "Not a Loupe zip")
+        # Only files Loupe wrote itself: zips and lists in Downloads.
+        if not (os.path.dirname(os.path.normcase(p)) == os.path.normcase(str(DOWNLOADS)) and "(Loupe)" in p and p.endswith((".zip", ".csv")) and os.path.isfile(p)):
+            raise HTTPException(400, "Not a file Loupe made")
         subprocess.Popen(f'explorer /select,"{os.path.normpath(p)}"', creationflags=NO_WINDOW)
         return {"ok": True}
 
@@ -596,6 +737,22 @@ def create_app(ctx):
         return {"ok": True}
 
     lib = {"n": -1, "ids": None, "embs": None}
+    pcs = {"n": -1, "ids": [], "embs": None}
+
+    def pc_matches(t, limit):
+        w = getattr(ctx, "pcwords", None)
+        if not w or not store.settings().get("pc_words"):
+            return []
+        if pcs["n"] != w.version:
+            n = w.version
+            rows = store.q("select l.rowid as id, l.path, p.emb from pcwords p join localfiles l on l.path=p.path where p.emb is not null")
+            mine = {os.path.normcase(r["path"]) for r in store.q("select path from images")}  # also the removed ones
+            rows = [r for r in rows if r["path"] not in mine]
+            pcs.update(n=n, ids=[-r["id"] for r in rows], embs=np.stack([np.frombuffer(r["emb"], np.float32) for r in rows]) if rows else None)
+        if pcs["embs"] is None:
+            return []
+        sims = (pcs["embs"] @ t.T).max(axis=1)
+        return [(float(sims[k]), pcs["ids"][k]) for k in np.argsort(-sims)[:limit] if sims[k] >= 0.16]
 
     @app.get("/api/library")
     async def library(q: str = "", limit: int = 300):
@@ -607,7 +764,6 @@ def create_app(ctx):
             return {"items": [store_row(r["id"]) for r in rows], "searched": False}
         if not ctx.clip or not ctx.clip.ready:
             raise HTTPException(409, "The matching model is still loading. Try again in a few seconds.")
-        import numpy as np
         k = store.q("select count(*) as n, coalesce(max(id), 0) as m, coalesce(sum(removed), 0) as r, "
                     "coalesce(sum(emb is not null), 0) as e from images")[0]
         key = (k["n"], k["m"], k["r"], k["e"])  # any add, remove, restore or new embedding changes it
@@ -617,25 +773,32 @@ def create_app(ctx):
                 return [r["id"] for r in rows], (np.stack([np.frombuffer(r["emb"], np.float32) for r in rows]) if rows else None)
             lib["ids"], lib["embs"] = await asyncio.to_thread(build)
             lib["n"] = key
-        if lib["embs"] is None:
-            return {"items": [], "searched": True}
-        t = await asyncio.to_thread(ctx.clip.text_emb, [f"a photo of {q}", q, f"art of {q}"])
-        t = t.mean(axis=0)
-        t = t / np.linalg.norm(t)
-        sims = lib["embs"] @ t
-        order = np.argsort(-sims)[:limit]
-        items = []
-        for k in order:
-            if sims[k] < 0.16:  # the topic floor of the judge: below it, it is not about these words
-                break
-            row = store_row(lib["ids"][k])
-            if row:
-                row["match"] = round(float(sims[k]), 3)
-                items.append(row)
-        return {"items": items, "searched": True}
+        en = await eng.to_english(q)
+
+        def find():
+            t = []
+            for w in readings(q, en):
+                v = ctx.clip.text_emb([f"a photo of {w}", w, f"art of {w}"]).mean(axis=0)
+                t.append(v / np.linalg.norm(v))
+            t = np.stack(t)
+            hits = pc_matches(t, limit)
+            if lib["embs"] is not None:
+                sims = (lib["embs"] @ t.T).max(axis=1)
+                hits += [(float(sims[k]), lib["ids"][k]) for k in np.argsort(-sims)[:limit] if sims[k] >= 0.16]  # the topic floor of the judge
+            hits.sort(key=lambda x: -x[0])
+            items = []
+            for s, iid in hits[:limit]:
+                if s < hits[0][0] - 0.06:  # far behind the best one: something else
+                    break
+                row = store_row(iid)
+                if row:
+                    row["match"] = round(s, 3)
+                    items.append(row)
+            return items
+        return {"items": await asyncio.to_thread(find), "searched": True, "english": en}
 
     def store_row(iid):
-        r = store.image(iid)
+        r = store.image(iid) if iid > 0 else pc_row(iid)
         if not r or r["removed"]:
             return None
         r.pop("emb", None)
@@ -647,6 +810,8 @@ def create_app(ctx):
         if not ctx.index:
             raise HTTPException(400, "The PC check is off.")
         ctx.index.start(store.settings().get("pc_folders") or [])
+        if getattr(ctx, "pcwords", None) and store.settings()["pc_words"]:
+            ctx.pcwords.start()
         return dict(ctx.index.state)
 
     @app.post("/api/history/clear")

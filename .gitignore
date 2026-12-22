@@ -10,3 +10,5 @@ CLAUDE.md
 HANDOFF.md
 SDD Loupe.md
 tests/motion_capture.py
+dist/
+installer/target/

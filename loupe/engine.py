@@ -22,10 +22,12 @@ from PIL import ImageOps
 
 from . import imaging
 from . import sources as S
+from .english import english
 from .ai import Judge, aesthetic, load_aesthetic
 from . import ai
 from .net import Net, Refused, TooBig, host_of
-from .store import DATA
+from .store import DATA, MODEL_DIR
+from .tokens import Tokens
 
 BUCKETS = {
     "saved": "Saved",
@@ -47,6 +49,7 @@ BUCKETS = {
     "save_failed": "Could not be saved to the folder",
     "no_licence": "No free-to-use licence",
     "watermarked": "Looked watermarked (stock preview)",
+    "video": "A video, not an image",
 }
 NEAR = {"loose": 4, "normal": 6, "strict": 10}
 _MANIFEST_LOCK = threading.Lock()
@@ -55,9 +58,15 @@ SIZE_PARAMS = {"w", "h", "width", "height", "auto", "fit", "crop", "q", "quality
                "size", "resize", "dl", "ixlib", "ixid", "fp-x", "fp-y", "fp-z", "rect", "sz", "scale"}
 AI_WORDS = re.compile(r"\b(ai[- ]?generated|ai[- ]?art|ai[- ]?made|midjourney|stable ?diffusion|dall[- ]?e|novelai|sdxl|#ai)\b", re.I)
 _DECODE = threading.BoundedSemaphore(4)  # big images take a lot of memory while decoding
+VIDEO = re.compile(r"\.(mp4|webm|m4v|mov|mkv|m3u8|mp3|m4a)$", re.I)
 LOW = 25        # refill a source buffer below this many candidates
 BATCH = 16
 WATCH_EVERY = 24 * 3600
+MOST = 10000
+WEB = re.compile(r"^(https?://|www\.)[^\s/]+\.[^\s/]+\S*$", re.I)
+# These describe their pictures in English, so a search in another language finds far more with the translation.
+ENGLISH_SITES = {"deviantart", "flickr", "openverse", "commons", "pexels", "stocksnap", "wallhaven", "artstation", "artic", "danbooru", "safebooru", "yandere",
+                 "konachan", "imgur", "bluesky", "mastodon"}
 LOW_DISK = 600 * 1024 * 1024  # stop saving below this much free space on the target drive
 
 
@@ -77,22 +86,24 @@ def url_key(url):
         path = re.sub(r"/s\d+x\d+/", "/", path)
     elif host.endswith("staticflickr.com"):
         path = re.sub(r"_[a-z]\.(jpg|png)$", r".\1", path)
-    elif host == "upload.wikimedia.org" and "/thumb/" in path:
-        path = path.replace("/thumb/", "/").rsplit("/", 1)[0]
+    elif host in ("upload.wikimedia.org", "thumb.wikimedia.org"):
+        host = "upload.wikimedia.org"
+        if "/thumb/" in path:
+            path = path.replace("/thumb/", "/").rsplit("/", 1)[0]
     elif host == "cdn.pixabay.com":
         path = re.sub(r"_(\d+|_?\w+)\.(jpg|png)$", "", path)
     elif host == "i.pximg.net":
         m = re.search(r"/(\d+)_p(\d+)", path)
         path = f"/{m.group(1)}_p{m.group(2)}" if m else path
-    q = [(k, v) for k, v in up.parse_qsl(p.query, keep_blank_values=True) if k.lower() not in SIZE_PARAMS]
+    q = [(k, v) for k, v in up.parse_qsl(p.query, keep_blank_values=True) if k.lower() not in SIZE_PARAMS and not k.lower().startswith("utm_")]
     if "wixmp" in host or host in ("images.pexels.com", "i.pinimg.com"):
         q = []
     return host + path + ("?" + up.urlencode(sorted(q)) if q else "")
 
 
-def wikimedia_thumb(url, width=2560):
+def wikimedia_thumb(url, width=3840):
     """The server-made smaller copy of a Wikimedia original, or None for other addresses."""
-    m = re.match(r"^https://upload\.wikimedia\.org/wikipedia/([\w-]+)/([0-9a-f])/([0-9a-f]{2})/([^/?#]+)$", url)
+    m = re.match(r"^https://upload\.wikimedia\.org/wikipedia/([\w-]+)/([0-9a-f])/([0-9a-f]{2})/([^/?#]+)(?:\?.*)?$", url)
     if not m:
         return None
     proj, a, ab, name = m.groups()
@@ -122,6 +133,12 @@ def clean_opts(o, settings):
     q = re.sub(r"\s+", " ", str(o.get("query") or "")).strip()[:200]
     without = [re.sub(r"\s+", " ", str(w)).strip()[:60] for w in (o.get("without") or [])][:20]
     without = [w for w in without if w]
+    typed = q.split(" ") if q else []
+    if typed and all(WEB.match(x) for x in typed):  # a web address instead of words: take the pictures of that page
+        o["pages"] = [x if x.lower().startswith("http") else "https://" + x for x in typed] + list(o.get("pages") or [])
+        o["sources"], o["sites"], o["subs"], o["boards"], o["free_only"], q = [], [], [], [], False, ""
+    if o.get("all"):
+        o["target"] = MOST
     try:
         target = int(o["target"]) if o.get("target") not in (None, "") else 50
     except (TypeError, ValueError):
@@ -129,6 +146,8 @@ def clean_opts(o, settings):
     if not 1 <= target <= 10000:
         raise ValueError("Ask for between 1 and 10,000 images.")
     keys = o.get("sources")
+    if keys is None and o.get("all"):
+        keys = []
     if keys is None:
         keys = settings.get("sources") or [k for k, v in S.SOURCES.items() if v[2]]
     keys = [k for k in keys if k in S.SOURCES]
@@ -170,6 +189,7 @@ def clean_opts(o, settings):
             return d
     types = [t for t in (o.get("types") or TYPES) if t in TYPES] or TYPES
     return {
+        "all": bool(o.get("all") and pages and not q and not keys and not sites and not subs and not boards), "signin": str(settings.get("signin") or ""),
         "query": q, "without": without, "target": target, "sources": keys, "sites": sites, "pages": pages,
         "min_w": num("min_w", 500, 0, 20000), "min_h": num("min_h", 500, 0, 20000),
         "orientation": o.get("orientation") if o.get("orientation") in ("any", "landscape", "portrait", "square") else "any",
@@ -229,6 +249,18 @@ class Batcher:
                     fut.set_exception(e)
 
 
+def label_of(opts):
+    """What a search is called in the list: its words, or where its pages are."""
+    if opts.get("query"):
+        return opts["query"]
+    pages = opts.get("pages") or []
+    if not pages:
+        return "Look-alikes of my examples" if opts.get("pos") else "Images"
+    p = up.urlsplit(pages[0])
+    name = (p.hostname or "").removeprefix("www.") + up.unquote(p.path).rstrip("/")
+    return name[:80] + (f" (+{len(pages) - 1})" if len(pages) > 1 else "")
+
+
 class Feed:
     def __init__(self, key, label, factory):
         self.key, self.label, self.factory = key, label, factory
@@ -283,13 +315,16 @@ class Run:
         self.blocked = [b.lower() for b in eng.store.settings().get("blocked") or []]
         self._dirty = True
         self._last_save = 0
+        self.english = ""       # the words in English, for the matching model
+        self.unchecked = False  # the user did not want to wait for the matching model
 
     # ------------------------------------------------------------ view and events
     def view(self):
         return {"id": self.id, "query": self.opts["query"], "state": self.state, "message": self.message,
                 "target": self.target, "saved": self.saved, "staged": len(self.staged), "mode": self.opts["mode"],
                 "ledger": dict(self.ledger), "sources": [f.view() for f in self.feeds.values()],
-                "relevance": self.relevance, "folder": str(self.folder), "seconds": round(time.time() - self.started)}
+                "relevance": self.relevance, "folder": str(self.folder), "seconds": round(time.time() - self.started), "label": label_of(self.opts),
+                "english": self.english, "all": bool(self.opts.get("all"))}
 
     def changed(self):
         self._dirty = True
@@ -316,11 +351,12 @@ class Run:
     # ------------------------------------------------------------ supply
     def _make_feeds(self):
         o, net = self.opts, self.eng.net
-        sopts = {"safe": o["safe"]}
+        sopts = {"safe": o["safe"], "signin": o.get("signin") or ""}
+        en = self.english or o["query"]
         for k in o["sources"]:
             if k not in self.feeds:
                 label, _, _, fn = S.SOURCES[k]
-                self.feeds[k] = Feed(k, label, lambda fn=fn: fn(net, o["query"], sopts))
+                self.feeds[k] = Feed(k, label, lambda fn=fn, w=en if k in ENGLISH_SITES else o["query"]: fn(net, w, sopts))
         for d in o["sites"]:
             key = "site:" + d
             if key not in self.feeds:
@@ -334,7 +370,7 @@ class Run:
             key = "board:" + d
             if key not in self.feeds:
                 _, fn = S.board_source(d)
-                self.feeds[key] = Feed(key, d, lambda fn=fn: fn(net, o["query"], sopts))
+                self.feeds[key] = Feed(key, d, lambda fn=fn: fn(net, en, sopts))
         for sub in o.get("subs") or []:
             key = "reddit:" + sub.lower()
             if key not in self.feeds:
@@ -367,6 +403,8 @@ class Run:
         h = host_of(c.url)
         if any(h == b or h.endswith("." + b) for b in self.blocked):
             return self.count("blocked")
+        if VIDEO.search(up.urlsplit(c.url).path):
+            return self.count("video")
         o = self.opts
         if c.width and c.height:
             if c.width < o["min_w"] or c.height < o["min_h"]:
@@ -552,25 +590,29 @@ class Run:
         clip = self.eng.clip
         if self.judge is not None or self.relevance == "off":
             return self.judge
-        while clip is not None and clip.status in ("loading", "off"):
+        o = self.opts
+        if not (o["query"] or o["pos"] or o["neg"] or o["without"]) and not (clip is not None and clip.ready):
+            return None  # the pictures of a page are all wanted: nothing to wait for
+        while clip is not None and clip.status in ("loading", "off") and not self.unchecked:
             if clip.status == "off":
                 clip.start()
             self.relevance = "waiting"
-            self.message = "Waiting for the matching model to load"
+            self.message = "Waiting for the matching model"
             self.changed()
             await asyncio.sleep(0.5)
         if clip is None or not clip.ready:
             self.relevance = "off"
-            self.message = "The matching model is not available, so images are not checked for topic"
+            self.message = "Images are not checked for topic in this search"
             self.changed()
             return None
         async with self.lock:
             if self.judge is None:
                 pos = await self.eng.ref_embs(self.opts["pos"])
                 neg = await self.eng.ref_embs(self.opts["neg"])
-                self.judge = await asyncio.to_thread(Judge, clip, self.opts["query"], self.opts["without"],
+                skip = [w for x in self.opts["without"] for w in {x, await self.eng.to_english(x) or x}]
+                self.judge = await asyncio.to_thread(Judge, clip, self.opts["query"], skip,
                                                      pos if len(pos) else None, neg if len(neg) else None,
-                                                     self.opts["strictness"], self.opts.get("skip_wm", True))
+                                                     self.opts["strictness"], self.opts.get("skip_wm", True) and bool(self.opts["query"]), self.english)
                 self.relevance = "on"
                 if self.message.startswith("Waiting for the matching"):
                     self.message = ""
@@ -579,15 +621,32 @@ class Run:
 
     # ------------------------------------------------------------ judging helpers
     async def _download(self, url, c, max_bytes=None):
-        """Original bytes, with Wikimedia's smaller copy when the original is over the size cap."""
+        """Original bytes, with Wikimedia's smaller copy when the original is over the size cap. A hiccup of the line or the site gets a second try."""
         kw = {"max_bytes": max_bytes} if max_bytes else {}
         try:
-            return (await self.eng.net.fetch_image(url, c.referer or None, **kw))[0]
+            for last in (False, True):
+                try:
+                    return (await self.eng.net.fetch_image(url, c.referer or None, **kw))[0]
+                except (TooBig, asyncio.CancelledError):
+                    raise
+                except Refused as e:
+                    if last or not re.search(r"HTTP (408|429|5\d\d)", str(e)):
+                        raise
+                    self.eng.retried += 1
+                    await asyncio.sleep(2 + 2 * random.random())
+                except Exception:
+                    if last:
+                        raise
+                    self.eng.retried += 1
+                    await asyncio.sleep(0.5 + random.random())
         except TooBig:
             alt = wikimedia_thumb(url)
             if not alt:
                 raise
-            return (await self.eng.net.fetch_image(alt, c.referer or None, **kw))[0]
+            try:
+                return (await self.eng.net.fetch_image(alt, c.referer or None, **kw))[0]
+            except (Refused, TooBig):  # the original is narrower than that
+                return (await self.eng.net.fetch_image(wikimedia_thumb(url, 1920), c.referer or None, **kw))[0]
 
     async def _get(self, url, c, max_bytes=None):
         """Downloads and inspects. Returns (info, None) or (None, ledger bucket)."""
@@ -701,6 +760,8 @@ class Run:
             if o["mode"] == "best":
                 return await self._stage_preview(f, c, pre, emb, score, look)
         info, bad = await self._get(c.url, c)
+        if bad and pre is not None and not self._filters(pre):
+            info, bad = pre, None  # the original is gone, but the copy that was judged is big enough for what was asked
         if bad:
             return self.count(bad)
         d = self._filters(info) or self._dup_hash(info["sha"], info["ph"])
@@ -781,7 +842,7 @@ class Run:
         """A free file name in the run folder. Names are shared by every run writing to that folder."""
         tpl = self.eng.store.settings().get("name_template") or "{query} {n}"
         reg = self.eng.folder_names(self.folder)
-        q = safe_name(self.opts["query"] or "image", 60)  # short enough that the number is never cut off
+        q = safe_name(self.opts["query"] or self.folder.name or "image", 60)  # short enough that the number is never cut off
         w, h = (info or {}).get("w", 0), (info or {}).get("h", 0)
 
         def stem_for(n):
@@ -972,15 +1033,20 @@ class Run:
     async def main(self):
         self.stopping = False
         self.abort = False
+        self.unchecked = False
+        if self.judge is None:
+            self.relevance = "waiting"
         self.state, self.message = "running", ""
         self.save_error = ""
         self.started = time.time()
         # What other runs saved or removed since this run was made also counts (get more, continue).
         self.hist = await asyncio.to_thread(self.eng.store.history, self.id)
         self.saved = len(self.eng.store.images(self.id))
-        self._make_feeds()
         ticker = asyncio.ensure_future(self._ticker())
         try:
+            if self.opts["query"]:
+                self.english = await self.eng.to_english(self.opts["query"])
+            self._make_feeds()
             for f in self.feeds.values():
                 if not f.ended:
                     f.want.set()
@@ -1007,6 +1073,9 @@ class Run:
             elif self.save_error:
                 self.state = "failed"
                 self.message = f"{self.save_error}. {self.saved} of {self.target} saved."
+            elif self.opts.get("all") and self.saved:
+                self.state, self.target = "done", self.saved
+                self.message = f"Saved all {self.saved} images of this page."
             else:
                 self.state = "exhausted"
                 self.message = self._exhausted_message()
@@ -1028,8 +1097,8 @@ class Run:
             for f in self.feeds.values():
                 if f.status in ("searching", "active", "waiting") and not f.ended:
                     f.status = "paused"
-            if self.relevance == "off":
-                self.message += " Topic check was off (model not available)."
+            if self.relevance == "off" and self.opts["query"]:
+                self.message += " They were not checked for topic."
             ticker.cancel()
             self.eng.store.update_run(self.id, finished=time.time())
             self._flush(force=True)
@@ -1040,13 +1109,18 @@ class Run:
             self.eng.run_finished(self)
 
     def _exhausted_message(self):
+        bad = [f.error for f in self.feeds.values() if f.error]
+        if self.opts["pages"] and not self.opts["query"] and not self.saved and bad and not sum(self.ledger.values()):
+            return bad[0]
         rej = [(n, k) for k, n in self.ledger.items() if k != "saved" and n]
         msg = f"Saved {self.saved} of {self.target}: the sources ran out of new images."
+        if self.opts.get("all"):
+            msg = "No new images on this page."
         if rej:
             n, k = max(rej)
             msg += f" Most were left out as '{BUCKETS.get(k, k)}' ({n})."
             if k in ("too_small", "filtered", "off_topic"):
-                msg += " Loosen that filter or add sources to get more."
+                msg += " Loosen that filter to get more." if self.opts.get("all") else " Loosen that filter or add sources to get more."
         return msg
 
     def start(self):
@@ -1091,6 +1165,8 @@ class Engine:
         self.logs = deque(maxlen=300)
         self._folders = {}
         self.queue = deque()
+        self.retried = 0
+        self.on_finished = None  # the window lets the taskbar button blink
         store.mark_interrupted()
 
     def folder_names(self, folder):
@@ -1131,11 +1207,30 @@ class Engine:
             except RuntimeError:
                 pass
 
+    async def to_english(self, text):
+        if self.net is None or not hasattr(self.net, "get"):
+            return ""
+        s = self.store.settings()
+        if self._tokens is None and (MODEL_DIR / "tokenizer.json").is_file():
+            try:
+                self._tokens = await asyncio.to_thread(Tokens, MODEL_DIR / "tokenizer.json")
+            except (OSError, ValueError, KeyError):
+                pass  # still being downloaded
+        return await english(self.net, self.store, text, s.get("lang") or self.own_language, tokens=self._tokens)
+
+    _tokens = None
+
+    own_language = "en"
+
     # ------------------------------------------------------------ runs
     def folder_for(self, opts):
         base = Path(self.store.settings().get("out_dir") or (Path.home() / "Pictures" / "Loupe"))
-        name = opts["query"] or (host_of(opts["pages"][0]) if opts["pages"] else "") or "examples"
-        return base / safe_name(name)
+        name = opts["query"]
+        if not name and opts["pages"]:
+            p = up.urlsplit(opts["pages"][0])
+            last = [x for x in up.unquote(p.path).split("/") if x]
+            name = (p.hostname or "").removeprefix("www.") + (" " + " ".join(last[-2:]) if last else "")
+        return base / safe_name(name or "examples")
 
     async def start_run(self, raw, queue=False):
         """Starts a run. With queue=True it waits in line while another run is working."""
@@ -1156,6 +1251,11 @@ class Engine:
     def run_finished(self, run):
         """Called by every run when it ends: starts the next search in line."""
         self.pump()
+        if self.on_finished and not run.stopping:
+            try:
+                self.on_finished(run)
+            except Exception as e:
+                self.log(f"on_finished: {e}")
 
     def pump(self):
         """Starts the next search in line when nothing is working. Safe to call any time."""
@@ -1236,6 +1336,7 @@ class Engine:
         k = max(1, min(10000, int(k)))
         run = self.runs.get(rid) or await self._revive(rid)
         run.target = max(run.target, len(self.store.images(rid))) + k
+        run.opts["all"] = False
         self.store.update_run(rid, target=run.target)
         if not run.active:
             for f in run.feeds.values():   # pages the source already said were the last stay finished
@@ -1277,7 +1378,7 @@ class Engine:
             return None
         return {"id": rid, "query": r["query"], "state": r["state"], "message": "", "target": r["target"],
                 "saved": len(self.store.images(rid)), "staged": 0, "mode": json.loads(r["opts"] or "{}").get("mode", "fast"),
-                "ledger": json.loads(r["ledger"] or "{}"), "folder": r["folder"], "relevance": "",
+                "label": label_of(json.loads(r["opts"] or "{}")), "english": "", "all": bool(json.loads(r["opts"] or "{}").get("all")), "ledger": json.loads(r["ledger"] or "{}"), "folder": r["folder"], "relevance": "",
                 "sources": list(json.loads(r["sources"] or "{}").values()), "seconds": 0}
 
     async def stop_all(self):
@@ -1334,6 +1435,12 @@ class Engine:
     async def add_ref_url(self, url, referer=None):
         b, _ = await self.net.fetch_image(url, referer)
         return await self.add_ref_bytes(b, url)
+
+    async def add_ref_file(self, path, emb=None):
+        r = await self.add_ref_bytes(await asyncio.to_thread(Path(path).read_bytes), "")
+        if emb:
+            self.store.x("update refs set emb=? where id=?", (emb, r["id"]))
+        return r
 
     async def add_ref_image(self, iid):
         im = self.store.image(iid)

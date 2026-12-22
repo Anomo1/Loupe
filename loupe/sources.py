@@ -6,15 +6,24 @@ controller marks it and pages the other sources deeper.
 import asyncio
 import html
 import json
+import os
 import re
 import subprocess
 import sys
 import urllib.parse as up
 from dataclasses import dataclass, field
 
+from . import pages
+from .store import INSTALLED
+
 
 class SourceError(Exception):
     pass
+
+
+def _nothing(name, r):
+    """What to tell when a site answered without pictures."""
+    return SourceError(f"{name} gave no results" + ("" if r.status_code == 200 else f" (HTTP {r.status_code})"))
 
 
 @dataclass
@@ -44,6 +53,8 @@ def _clean(s, n=200):
 
 
 def _json(r, name):
+    if r.status_code == 429 or r.status_code >= 500:  # some say so in tidy JSON, which looked like "no results"
+        raise SourceError(f"{name} is too busy or answers no more questions for now. Try again later.")
     try:
         return r.json()
     except Exception:
@@ -104,7 +115,7 @@ async def bing(net, q, opts, name="bing"):
     r = await net.get("https://www.bing.com/images/search", params={"q": q, "first": 1, "adlt": safe.lower()}, cookies=cookies)
     first = _bing_parse(r.text)
     if not first:
-        raise SourceError(f"Bing gave no results (HTTP {r.status_code})")
+        raise _nothing("Bing", r)
     for c in first:
         c.source = name
     yield first
@@ -163,7 +174,7 @@ async def brave(net, q, opts):
     r = await net.get("https://search.brave.com/images", params=params)
     urls = re.findall(r'properties:\{url:"([^"]+)"', r.text)
     if not urls:
-        raise SourceError(f"Brave gave no results (HTTP {r.status_code})")
+        raise _nothing("Brave", r)
     seen, out = set(), []
     for u in urls:
         u = u.encode().decode("unicode_escape", "ignore") if "\\u" in u else u
@@ -189,7 +200,7 @@ async def tumblr(net, q, opts):
         if w >= 400 and (key not in small or w < small[key][0]):
             small[key] = (w, u)
     if not best:
-        raise SourceError(f"Tumblr gave no results (HTTP {r.status_code})")
+        raise _nothing("Tumblr", r)
     yield [Candidate(url=u, source="tumblr", width=w, height=h, referer="https://www.tumblr.com/",
                      preview=small[k][1] if k in small and small[k][1] != u else "")
            for k, (w, h, u) in best.items() if w >= 400]
@@ -220,7 +231,7 @@ async def flickr(net, q, opts):
                 prev[pid] = u
         if not by_id:
             if page == 1:
-                raise SourceError(f"Flickr gave no results (HTTP {r.status_code})")
+                raise _nothing("Flickr", r)
             return
         yield [Candidate(url=u, source="flickr", referer="https://www.flickr.com/", preview=prev.get(pid, "") if prev.get(pid) != u else "")
                for pid, (rank, u) in by_id.items() if rank < 99]
@@ -244,7 +255,7 @@ async def deviantart(net, q, opts):
                 best[key] = (w, int(m.group(2)) if m else 0, u)
         if not best:
             if page == 1:
-                raise SourceError(f"DeviantArt gave no results (HTTP {r.status_code})")
+                raise _nothing("DeviantArt", r)
             return
         seen.update(best)
         yield [Candidate(url=u, source="deviantart", width=w, height=h, referer="https://www.deviantart.com/")
@@ -323,32 +334,39 @@ async def wallhaven(net, q, opts):
 
 # ---------------------------------------------------------------- Wikimedia Commons
 async def commons(net, q, opts):
-    offset = 0
-    for _ in range(20):
+    offset = busy = 0
+    for _ in range(22):
         r = await net.get("https://commons.wikimedia.org/w/api.php", params={
             "action": "query", "format": "json", "generator": "search", "gsrsearch": "filetype:bitmap " + q,
             "gsrnamespace": 6, "gsrlimit": 50, "gsroffset": offset, "prop": "imageinfo",
-            "iiprop": "url|size|mime|extmetadata", "iiurlwidth": 2560, "iiextmetadatafilter": "LicenseShortName|Artist"},
+            "iiprop": "url|size|mime|extmetadata", "iiurlwidth": 3840, "iiextmetadatafilter": "LicenseShortName|Artist"},
             headers={"User-Agent": "Loupe/0.1 (personal image search app)"})
         j = _json(r, "Wikimedia")
+        if j.get("error"):  # its search is often too busy for a second
+            busy += 1
+            if busy > 2:
+                raise SourceError("Wikimedia is too busy or answers no more questions for now. Try again later.")
+            await asyncio.sleep(2 * busy)
+            continue
         pages = ((j.get("query") or {}).get("pages") or {}).values()
         out = []
         for p in sorted(pages, key=lambda x: x.get("index", 0)):
             ii = (p.get("imageinfo") or [{}])[0]
             if ii.get("mime") not in ("image/jpeg", "image/png", "image/webp", "image/tiff"):
                 continue
-            big = ii.get("width", 0) > 2560 or ii.get("mime") == "image/tiff"
+            big = ii.get("width", 0) > 3840 or ii.get("mime") == "image/tiff"
             meta = ii.get("extmetadata") or {}
             w, h = ii.get("width", 0), ii.get("height", 0)
             if big and w:
-                w, h = ii.get("thumbwidth", 2560), ii.get("thumbheight", 0)
-            full = ii.get("thumburl") if big else ii.get("url")
+                w, h = ii.get("thumbwidth", 3840), ii.get("thumbheight", 0)
+            orig = (ii.get("url") or "").split("?")[0]
+            full = (ii.get("thumburl") or orig).split("?")[0] if big else orig
             pv = ""
-            if w > 900 and "/thumb/" not in (ii.get("url") or ""):
-                m = re.match(r"^(https://upload\.wikimedia\.org/wikipedia/[\w-]+)/([0-9a-f])/([0-9a-f]{2})/([^/?#]+)$", ii.get("url") or "")
-                if m:
+            if w > 1000 and "/thumb/" not in orig:
+                m = re.match(r"^(https://upload\.wikimedia\.org/wikipedia/[\w-]+)/([0-9a-f])/([0-9a-f]{2})/([^/?#]+)$", orig)
+                if m:  # Wikimedia only makes a few widths: 330, 500, 960, 1280, 1920, 3840
                     nm = m.group(4)
-                    pv = f"{m.group(1)}/thumb/{m.group(2)}/{m.group(3)}/{nm}/640px-{nm}" + ("" if nm.lower().endswith((".jpg", ".jpeg", ".png")) else ".jpg")
+                    pv = f"{m.group(1)}/thumb/{m.group(2)}/{m.group(3)}/{nm}/960px-{nm}" + ("" if nm.lower().endswith((".jpg", ".jpeg", ".png")) else ".jpg")
             out.append(Candidate(url=full, preview=pv, source="commons",
                                  page=ii.get("descriptionurl", ""), title=_clean(p.get("title", "").removeprefix("File:")),
                                  width=w, height=h,
@@ -397,7 +415,7 @@ async def pexels(net, q, opts):
                                  source="pexels", page=f"https://www.pexels.com/photo/{pid}/", license="Pexels licence"))
         if not out:
             if page == 1:
-                raise SourceError(f"Pexels gave no results (HTTP {r.status_code})")
+                raise _nothing("Pexels", r)
             return
         yield out
 
@@ -417,7 +435,7 @@ async def pixabay(net, q, opts):
                                  referer="https://pixabay.com/", license="Pixabay licence"))
         if not out:
             if page == 1:
-                raise SourceError(f"Pixabay gave no results (HTTP {r.status_code})")
+                raise _nothing("Pixabay", r)
             return
         yield out
 
@@ -456,22 +474,72 @@ async def searxng(net, q, opts):
 
 
 # ---------------------------------------------------------------- Any gallery URL (gallery-dl)
-def _gallery_dl_urls(url, start, end):
-    p = subprocess.run([sys.executable, "-m", "gallery_dl", "-g", "--range", f"{start}-{end}", url],
-                       capture_output=True, text=True, timeout=180, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    urls = [u.strip().lstrip("| ") for u in p.stdout.splitlines() if u.strip().lstrip("| ").startswith("http")]
-    return urls, p.stderr.strip().splitlines()[-1:] if p.stderr.strip() else []
+def _gallery_dl():
+    """gallery-dl is a program of its own (GPL): beside Loupe.exe when installed, from the Python environment otherwise."""
+    if INSTALLED:
+        return [os.path.join(os.path.dirname(sys.executable), "gallery-dl.exe")]
+    return [sys.executable, "-m", "gallery_dl"]
+
+
+def signin_args(signin):
+    """How gallery-dl gets the sign-in the user chose to share: from Firefox, or from a cookies.txt file."""
+    if signin == "firefox":
+        return ["--cookies-from-browser", "firefox"]
+    return ["--cookies", signin] if signin and os.path.isfile(signin) else []
+
+
+def _gallery_dl_urls(url, start, end, signin=""):
+    """[(address, spare address)], and the last line of what went wrong."""
+    p = subprocess.run([*_gallery_dl(), "--config-ignore", "-g", *signin_args(signin), "--range", f"{start}-{end}", "--", url], stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, env={**os.environ, "PYTHONUTF8": "1"},
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    out = []
+    for line in p.stdout.splitlines():
+        u = line.strip()
+        if u.startswith("| "):  # another address of the same picture
+            if out and not out[-1][1] and u[2:].startswith("http"):
+                out[-1] = (out[-1][0], u[2:])
+        elif u.startswith("http"):
+            out.append((u, ""))
+    err = p.stderr.strip().splitlines()
+    return out, err[-1] if err else ""
+
+
+def _from_page(url, spare, title, page):
+    return Candidate(url=url, source="page", page=page, title=_clean(title), referer=page, extra={"fallback": spare} if spare else {})
 
 
 async def gallery(net, url, opts):
-    start, step = 1, 100
-    for _ in range(30):
-        urls, err = await asyncio.to_thread(_gallery_dl_urls, url, start, start + step - 1)
-        if not urls:
-            if start == 1:
-                raise SourceError("gallery-dl: " + (err[0][:120] if err else "no images at that address"))
+    """Everything on one page: gallery-dl for the sites it knows, otherwise the pictures in the page itself."""
+    if pages.PIC.search(up.urlsplit(url).path) and not url.endswith("/"):
+        try:
+            async for p in pages.read(net, url, _from_page):
+                yield p
             return
-        yield [Candidate(url=u, source="page", page=url, referer=url) for u in urls]
+        except Exception:
+            pass  # a site that shows a web page at an address that ends in .jpg
+    start, step = 1, 100
+    for _ in range(100):
+        urls, err = await asyncio.to_thread(_gallery_dl_urls, url, start, start + step - 1, opts.get("signin") or "")
+        if not urls:
+            if start > 1:
+                return
+            got = 0
+            try:
+                async for p in pages.read(net, url, _from_page):
+                    got += len(p)
+                    yield p
+            except Exception as e:
+                if got:
+                    return
+                w = str(e)
+                raise SourceError("That site does not let programs open this page. If you can see it signed in, see Sign-in in Settings." if re.search(r"HTTP (401|403|429)", w)
+                                  else "There is no page at that address." if re.search(r"HTTP 4|unknown address", w) else f"Could not open that page ({w[:80] or type(e).__name__})")
+            if not got:
+                why = re.sub(r"^\[[^\]]*\]\[?\w*\]?\s*", "", err)
+                raise SourceError(why[:140] if why and "nsupported" not in why else "No pictures on that page. It may need a sign-in, see Settings.")
+            return
+        yield [Candidate(url=u, source="page", page=url, referer=url, extra={"fallback": s} if s else {}) for u, s in urls if not pages.FILM.search(u)]
         if len(urls) < step:
             return
         start += step
@@ -516,7 +584,7 @@ async def artstation(net, q, opts):
         data = _json(r, "ArtStation").get("data") or []
         if not data:
             if page == 1:
-                raise SourceError(f"ArtStation gave no results (HTTP {r.status_code})")
+                raise _nothing("ArtStation", r)
             return
         projects = [d for d in data if not (opts.get("safe", True) and (d.get("hide_as_adult") or d.get("is_adult_content")))]
 
@@ -577,7 +645,7 @@ async def daum(net, q, opts):
         seen.update(c.url for c in out)
         if not out:
             if page == 1:
-                raise SourceError(f"Daum gave no results (HTTP {r.status_code})")
+                raise _nothing("Daum", r)
             return
         yield out
 

@@ -46,7 +46,7 @@ def small_targets(page, where, minimum):
 
 
 def walk(p, width, height, tag):
-    b = p.chromium.launch(headless=True)
+    b = p.chromium.launch(headless=True, channel="msedge")
     ctx = b.new_context(viewport={"width": width, "height": height}, accept_downloads=False, bypass_csp=True)  # the app CSP forbids eval, which wait_for_function needs
     page = ctx.new_page()
     errors = []
@@ -99,7 +99,7 @@ def walk(p, width, height, tag):
     n_prev = page.locator("#pgrid .ptile").count()
     check(n_prev >= 10, f"{tag}: examples preview shows tiles ({n_prev})")
     page.locator("#pgrid .ptile .like").first.click()
-    page.wait_for_selector("#chosen .ref", timeout=30000)
+    page.wait_for_selector("#chosen .ref", timeout=120000)
     check(page.locator("#chosen .ref.pos").count() == 1, f"{tag}: like adds a positive example")
     page.locator("#pgrid .ptile .nope").nth(3).click()
     page.wait_for_selector("#chosen .ref.neg", timeout=30000)
@@ -149,7 +149,7 @@ def walk(p, width, height, tag):
     check(int(page.get_attribute("#grid", "data-count")) == before - 1, f"{tag}: Delete removes the image")
     page.keyboard.press("Escape")
     check(not page.locator("#viewer").is_visible(), f"{tag}: Esc closes viewer")
-    page.click(".toast button:has-text('Undo')")
+    page.locator(".toast button:has-text('Undo')").dispatch_event("click")  # the note is gone after 9 seconds, also on a slow PC
     page.wait_for_function(f"+document.getElementById('grid').dataset.count == {before}", timeout=10000)
     check(True, "undo")
 

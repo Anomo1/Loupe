@@ -26,7 +26,7 @@ def shown_id(page):
 
 
 with sync_playwright() as p:
-    b = p.chromium.launch(headless=True)
+    b = p.chromium.launch(headless=True, channel="msedge")
     page = b.new_context(viewport={"width": 1440, "height": 900}, bypass_csp=True).new_page()
     errors = []
     page.on("console", lambda m: errors.append(m.text) if m.type in ("error", "warning") else None)

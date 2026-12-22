@@ -5,7 +5,6 @@ import warnings
 
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
-from scipy.fft import dct
 
 MAX_PIXELS = 60_000_000  # checked from the header, before any pixel is decoded
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS  # Pillow warns above this and refuses at twice it; decode() refuses above it first
@@ -55,10 +54,15 @@ def to_int64(u):
     return u - (1 << 64) if u >= (1 << 63) else u
 
 
+_K = np.arange(32)
+_DCT = np.sqrt(2 / 32) * np.cos(np.pi * (2 * _K[None, :] + 1) * _K[:, None] / 64)
+_DCT[0] /= np.sqrt(2)
+
+
 def phash(img):
     """64-bit DCT perceptual hash as a signed int (fits SQLite)."""
     g = np.asarray(img.resize((32, 32), Image.LANCZOS).convert("L"), dtype=np.float64)
-    d = dct(dct(g, axis=0, norm="ortho"), axis=1, norm="ortho")[:8, :8].flatten()
+    d = (_DCT[:8] @ g @ _DCT[:8].T).flatten()
     med = np.median(d[1:])
     bits = d > med
     v = 0

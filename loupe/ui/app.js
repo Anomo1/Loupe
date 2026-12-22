@@ -5,6 +5,50 @@ const T = new URLSearchParams(location.search).get("t") || "";
 const $ = (id) => document.getElementById(id);
 const u = (p) => p + (p.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(T);
 
+// ---------------------------------------------------------------- languages (lang.js): the code only writes English, texts are looked up when shown
+const LANG = document.documentElement.lang || "en";
+const COL = ["en", "es", "fr", "de", "nl", "pt", "zh", "ja", "ru"].indexOf(LANG);
+const TEXTS = {}, PATTERNS = [];
+if (COL > 0) for (const row of window.LOUPE_ROWS.split("\n")) {
+  const c = row.split("\u00a6");
+  if (c.length !== 9) continue;
+  if (!/\{[#*]?\}/.test(c[0])) { TEXTS[c[0]] = c[COL]; continue; }
+  const kinds = [...c[0].matchAll(/\{([#*]?)\}/g)].map((m) => m[1]);
+  const re = c[0].split(/\{[#*]?\}/).map((p) => p.replace(/[.*+?^$()|[\]\\{}]/g, "\\$&"));
+  PATTERNS.push([new RegExp("^" + re.reduce((s, p, i) => s + (kinds[i - 1] === "#" ? "(\\d[\\d.,\\s\\u00a0\\u202f\\u2019]*)" : "(.+?)") + p) + "$", "s"), c[COL], kinds, c[0].length]);
+}
+PATTERNS.sort((x, y) => y[3] - x[3]);  // the text that says the most comes first
+const seenText = new Map();
+function tr(s) {
+  if (LANG === "en" || typeof s !== "string" || !/[a-z]{2}/i.test(s)) return s;
+  const key = s.trim().replace(/\s+/g, " ");
+  if (TEXTS[key]) return s.replace(s.trim(), () => TEXTS[key]);
+  if (seenText.has(s)) return seenText.get(s);
+  let out = s;
+  for (const [re, to, kinds] of PATTERNS) {
+    const m = re.exec(key);
+    if (!m) continue;
+    let i = 0;
+    out = to.replace(/\{([#*\d]?)\}/g, (_, k) => { const n = /\d/.test(k) ? +k : i++; return kinds[n] === "*" ? tr(m[n + 1]) : m[n + 1].trim(); });
+    break;
+  }
+  if (out === s && /[.)] (?=[A-Z\d])/.test(key)) {  // several sentences in one message
+    const parts = key.split(/(?<=[.)]) (?=[A-Z\d])/);
+    if (parts.length > 1 && parts.length < 8) out = parts.map(tr).join(" ");
+  }
+  if (out === s && window.LOUPE_MISSING && !/[.)] (?=[A-Z\d])/.test(key)) window.LOUPE_MISSING.add(key);
+  if (seenText.size > 3000) seenText.clear();
+  seenText.set(s, out);
+  return out;
+}
+const raw = (s) => document.createTextNode(s ?? "");  // words of the user or of a website: never translated
+function trPage(root = document.body) {
+  if (LANG === "en") return;
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  while (w.nextNode()) if (w.currentNode.data.trim()) w.currentNode.data = tr(w.currentNode.data);
+  root.querySelectorAll("[title],[aria-label],[placeholder],[alt]").forEach((e) => { for (const a of ["title", "aria-label", "placeholder", "alt"]) if (e.getAttribute(a)) e.setAttribute(a, tr(e.getAttribute(a))); });
+}
+
 // ---------------------------------------------------------------- icons (1.5 px, drawn slightly by hand)
 const ICONS = {
   search: '<path d="M10.6 17.1a6.4 6.4 0 1 0-.2 0Z"/><path d="m15.4 15.6 4.9 4.8"/>',
@@ -46,9 +90,9 @@ function h(tag, attrs = {}, ...kids) {
     if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else if (k === "class") e.className = v;
     else if (k === "icon") e.innerHTML = svg(v);
-    else e.setAttribute(k, v === true ? "" : v);
+    else e.setAttribute(k, v === true ? "" : /^(title|aria-label|placeholder)$/.test(k) ? tr(v) : v);
   }
-  for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) e.append(c instanceof Node ? c : String(c));
+  for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) e.append(c instanceof Node ? c : tr(String(c)));
   return e;
 }
 const ib = (icon, label, onclick, extra = {}) => h("button", { type: "button", class: "icon-btn", "aria-label": label, title: label, icon, onclick, ...extra });
@@ -91,13 +135,16 @@ const isMulti = () => !$("qMulti").hidden;
 function safeJSON(s) { try { return JSON.parse(s) || {}; } catch (e) { return {}; } }
 function saveComp() { localStorage.setItem(COMP_KEY, JSON.stringify(comp)); }
 const sizeText = (b) => (b >= 1048576 ? `${(b / 1048576).toFixed(b >= 10485760 ? 0 : 1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`);
-const fmt = (n) => Number(n || 0).toLocaleString("en-US");
+const fmt = (n) => Number(n || 0).toLocaleString(LANG === "en" ? "en-US" : LANG);
+const isPage = (s) => { const w = (s || "").trim().split(/\s+/); return w[0] !== "" && w.every((x) => /^(https?:\/\/|www\.)[^\s/]+\.[^\s/]+/i.test(x)); };
+const thumbOf = (im) => u(im.id < 0 ? `/api/pcthumb/${-im.id}` : `/api/thumb/${im.id}`);
+const mb = (b) => fmt(Math.round(b / 1048576));
 function ago(t) {
   const d = (Date.now() / 1000 - t);
   if (d < 60) return "just now";
   if (d < 3600) return `${Math.floor(d / 60)} min ago`;
   if (d < 86400) return `${Math.floor(d / 3600)} h ago`;
-  return new Date(t * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+  return new Date(t * 1000).toLocaleDateString(LANG === "en" ? "en-GB" : LANG, { day: "numeric", month: "short" });
 }
 
 // ---------------------------------------------------------------- toasts
@@ -132,9 +179,9 @@ function renderRail() {
     return h("li", {}, h("button", { type: "button", class: "run-item", "aria-current": S.cur && S.cur.id === r.id ? "true" : "false", onclick: () => openRun(r.id) },
       cover,
       h("span", { class: "run-txt" },
-        h("span", { class: "run-q" }, r.query || "(pasted page)"),
+        h("span", { class: "run-q" }, raw(r.query || "(pasted page)")),
         h("span", { class: "run-sub" }, h("span", {}, h("span", { class: "dot " + r.state }), STATE_WORD[r.state] || r.state),
-          h("span", {}, `${fmt(r.saved)}/${fmt(r.target)}`), h("span", {}, ago(r.created))))));
+          h("span", {}, r.all && r.saved < r.target ? fmt(r.saved) : `${fmt(r.saved)}/${fmt(r.target)}`), h("span", {}, ago(r.created))))));
   }));
   $("runsEmpty").hidden = S.runs.length > 0;
 }
@@ -148,14 +195,40 @@ function renderStatus() {
   const sx = st.searxng;
   const line = (cls, txt) => h("li", {}, h("span", { class: "dot " + cls }), txt);
   const items = [];
-  if (c.status === "ready") items.push(line("done", `Matching model ready (${c.detail || "GPU"})`));
-  else if (c.status === "loading") items.push(line("running", "Matching model is loading"));
-  else if (c.status === "failed") items.push(line("error", "Matching model failed, topic check off"));
+  const more = (txt, label, fn) => h("li", {}, h("span", { class: "dot " + (label === "Get it" ? "done" : "error") }), txt, h("button", { type: "button", class: "link small", onclick: fn }, label));
+  if (st.update && st.update.version) items.push(more(`Loupe ${st.update.version} is out`, "Get it", () => api("/api/update/open", { body: {} }).catch(fail)));
+  if (c.status === "ready") items.push(line("done", c.detail === "CPU" ? "Matching works on the processor" : "Matching works on the graphics card"));
+  else if (c.status === "loading") items.push(line("running", c.total ? `Getting the matching model: ${Math.floor(100 * c.done / c.total)}%` : "Matching model is loading"));
+  else if (c.status === "failed") items.push(more("No matching model", "Try again", retryModel));
+  const pw = st.pcwords || {};
+  if (pw.status === "reading" && pw.done < pw.total) items.push(line("running", `Looking at your pictures: ${fmt(pw.done)} of ${fmt(pw.total)}`));
+  renderFirst(c);
   if (ix.status === "indexing" || ix.status === "scanning") items.push(line("running", ix.total ? `Checking your PC: ${fmt(ix.done)} of ${fmt(ix.total)}` : "Looking through your PC folders"));
   else if (ix.status === "ready" || ix.files) items.push(line("done", `${fmt(ix.files)} pictures on your PC checked`));
   if (sx === "up") items.push(line("done", "SearXNG running"));
   else if (sx === "starting") items.push(line("running", "Starting SearXNG"));
   $("status").replaceChildren(...items);
+}
+
+async function retryModel() { try { await api("/api/model/start", { body: {} }); } catch (e) { fail(e); } }
+// The first start needs one download. It is said plainly, it shows how far it is, and searching works meanwhile.
+function renderFirst(c) {
+  const busy = c.status === "loading" && c.total > 0, bad = c.status === "failed";
+  $("first").hidden = !busy && !bad;
+  if (S.cur && S.cur.relevance === "waiting" && S.view === "run") renderRun();
+  if ($("first").hidden) return;
+  $("firstProg").hidden = $("firstNums").hidden = !busy;
+  $("firstRetry").hidden = !bad;
+  $("firstTxt").textContent = busy ? tr("One download, only this time: the part that looks at images and compares them with your words. It stays on this PC. You can already type a search, it starts by itself.")
+    : tr("The part that looks at images could not be loaded. Loupe goes on where it stopped when you try again. Searching works, but nothing checks whether an image fits your words.") + (c.detail ? ` (${c.detail})` : "");
+  if (!busy) return;
+  const k = c.done / c.total;
+  S.dl ||= { t: Date.now(), b: c.done };
+  const per = (c.done - S.dl.b) / Math.max(1, (Date.now() - S.dl.t) / 1000);
+  const left = per > 0 && Date.now() - S.dl.t > 3000 ? Math.ceil((c.total - c.done) / per / 60) : 0;
+  $("firstBar").style.transform = `scaleX(${k})`;
+  $("firstProg").setAttribute("aria-valuenow", String(Math.floor(k * 100)));
+  $("firstNums").textContent = tr(left ? `${mb(c.done)} of ${mb(c.total)} MB, about ${fmt(left)} min left` : `${mb(c.done)} of ${mb(c.total)} MB`);
 }
 
 // mobile drawer
@@ -164,26 +237,32 @@ function closeRail() { if (!$("rail").classList.contains("open")) return; $("rai
 
 // ---------------------------------------------------------------- composer
 function sourcesOn() { return comp.sources || S.st.sources.filter((s) => s.default || (s.key === "searxng" && S.st.searxng === "up")).map((s) => s.key); }
+const pageTyped = () => (isMulti() ? multiLines().length > 0 && multiLines().every(isPage) : isPage($("q").value));
 function updateFindLabel() {
   const n = parseInt($("count").value, 10);
   const k = isMulti() ? multiLines().length : 1;
-  $("findLabel").textContent = !(Number.isFinite(n) && n > 0) ? "Find images"
-    : k > 1 ? `Find ${fmt(n)} for each of ${k} searches` : `Find ${fmt(n)} image${n === 1 ? "" : "s"}`;
-  document.querySelectorAll("[data-count]").forEach((c) => c.setAttribute("aria-pressed", String(c.dataset.count === String(n))));
+  const page = pageTyped(), all = page && S.all !== false;
+  $("allBtn").hidden = !page;
+  $("allBtn").setAttribute("aria-pressed", String(all));
+  document.querySelector("[data-count='250']").hidden = page;
+  $("count").closest(".count-field").classList.toggle("all", all);
+  $("findLabel").textContent = tr(all ? (k > 1 ? `Get all images of ${k} pages` : "Get all images") : !(Number.isFinite(n) && n > 0) ? "Find images"
+    : k > 1 ? `Find ${fmt(n)} for each of ${k} searches` : n === 1 ? "Find 1 image" : `Find ${fmt(n)} images`);
+  document.querySelectorAll("[data-count]").forEach((c) => c.setAttribute("aria-pressed", String(!all && c.dataset.count === String(n))));
 }
 function updateToolLabels() {
   const n = comp.free_only ? "free only" : sourcesOn().length + comp.sites.length + comp.pages.length + comp.subs.length + comp.boards.length;
-  $("sourcesLabel").textContent = `Sources (${n})`;
+  $("sourcesLabel").textContent = tr(`Sources (${n})`);
   const f = [];
   if (comp.min_w || comp.min_h) f.push(`${comp.min_w}x${comp.min_h}+`);
-  if (comp.orientation !== "any") f.push(comp.orientation);
-  if (comp.strictness !== "normal") f.push(comp.strictness);
-  $("filtersLabel").textContent = f.length ? `Filters: ${f.join(", ")}` : "Filters";
+  if (comp.orientation !== "any") f.push(tr({ landscape: "Wide", portrait: "Tall", square: "Square" }[comp.orientation]));
+  if (comp.strictness !== "normal") f.push(tr(comp.strictness === "strict" ? "Strict" : "Loose"));
+  $("filtersLabel").textContent = f.length ? `${tr("Filters")}: ${f.join(", ")}` : tr("Filters");
   document.querySelectorAll(".seg-b").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.mode === comp.mode)));
 }
 function setErr(msg) {
   const e = $("qErr");
-  e.textContent = msg || "";
+  e.textContent = tr(msg || "");
   e.hidden = !msg;
 }
 
@@ -195,7 +274,8 @@ async function startRun(ev) {
   setErr("");
   $("q").removeAttribute("aria-invalid");
   cnt.removeAttribute("aria-invalid");
-  if (cnt.validity.badInput || cnt.value === "" || !(+cnt.value >= 1 && +cnt.value <= 10000) || !Number.isInteger(+cnt.value)) {
+  if (pageTyped() && S.all !== false) cnt.value = comp.target;
+  else if (cnt.validity.badInput || cnt.value === "" || !(+cnt.value >= 1 && +cnt.value <= 10000) || !Number.isInteger(+cnt.value)) {
     cnt.setAttribute("aria-invalid", "true");
     setErr("Type how many images you want: a whole number from 1 to 10,000.");
     cnt.focus();
@@ -217,7 +297,7 @@ async function startRun(ev) {
   const b = $("findBtn");
   b.disabled = true;
   try {
-    const r = await api("/api/runs", { body: { query: q, queries: lines.length > 1 ? lines : undefined, without, target: comp.target, sources: sourcesOn(),
+    const r = await api("/api/runs", { body: { all: pageTyped() && S.all !== false, query: q, queries: lines.length > 1 ? lines : undefined, without, target: comp.target, sources: sourcesOn(),
       sites: comp.sites, pages: comp.pages, subs: comp.subs, boards: comp.boards, free_only: comp.free_only, similar: comp.similar, skip_wm: comp.skip_wm,
       mode: comp.mode, strictness: comp.strictness, min_w: comp.min_w, min_h: comp.min_h, orientation: comp.orientation,
       types: comp.types, animated: comp.animated, skip_ai: comp.skip_ai, pos, neg } });
@@ -277,7 +357,7 @@ function renderSources(p) {
       kids.push(h("label", { class: "check" }, cb, s.label, note ? h("span", { class: "note" }, note) : null));
     }
   }
-  const tagList = (arr, render) => h("div", { class: "tags" }, arr.map((v, i) => h("span", { class: "tag" }, h("span", { title: v }, v),
+  const tagList = (arr, render) => h("div", { class: "tags" }, arr.map((v, i) => h("span", { class: "tag" }, h("span", {}, raw(v)),
     ib("x", `Remove ${v}`, () => { arr.splice(i, 1); saveComp(); render(p); updateToolLabels(); }))));
   const siteIn = h("input", { type: "text", placeholder: "artstation.com", "aria-label": "Website to search", spellcheck: "false" });
   const addSite = () => {
@@ -297,7 +377,7 @@ function renderSources(p) {
   pageIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addPage(); } });
   kids.push(h("h3", {}, "Search one website"),
     h("div", { class: "pop-row" }, siteIn, btn(null, "Add site", addSite)),
-    h("p", { class: "hint" }, "Finds images from that site through web search. Works for ArtStation, Behance, Reddit and most others."),
+    h("p", { class: "hint" }, "Finds images from that site through web search. Works for Behance, Reddit and most others."),
     tagList(comp.sites, renderSources),
     h("h3", {}, "Reddit communities"),
     (() => {
@@ -329,7 +409,7 @@ function renderSources(p) {
     tagList(comp.boards, renderSources),
     h("h3", {}, "Take images from a page"),
     h("div", { class: "pop-row" }, pageIn, btn(null, "Add page", addPage)),
-    h("p", { class: "hint" }, "A Pinterest board, a profile, a search page or a gallery on 250+ sites."),
+    h("p", { class: "hint" }, "A board, a profile, a gallery or any page with images. You can also type its address in the search box."),
     tagList(comp.pages, renderSources),
     h("div", { class: "pop-row" }, btn(null, "Use the default sources", () => { comp.sources = null; saveComp(); renderSources(p); updateToolLabels(); })));
   p.replaceChildren(...kids);
@@ -366,7 +446,7 @@ function renderFilters(p) {
     h("div", { class: "two" }, typeBox("jpg", "JPEG"), typeBox("png", "PNG"), typeBox("webp", "WebP"), typeBox("gif", "GIF"), typeBox("avif", "AVIF"), typeBox("bmp", "BMP and TIFF (saved as PNG)")),
     h("h3", {}, "Other"),
     toggle("animated", "Allow animated GIFs"),
-    toggle("skip_ai", "Skip images the site labels as AI-made", "Pixiv labels, titles"),
+    toggle("skip_ai", "Skip images the site labels as AI-made"),
     toggle("skip_wm", "Skip images that look watermarked", "catches about 4 in 10 stock previews"),
     toggle("free_only", "Free to use only", "licensed sources, licence on every image"),
     toggle("similar", "Also find look-alikes of my liked examples", "through Yandex"),
@@ -379,22 +459,21 @@ function closeTray() { $("tray").hidden = true; $("exBtn").setAttribute("aria-ex
 async function loadPreview() {
   const q = $("q").value.trim();
   openTray();
-  if (!q) { $("trayNote").textContent = "Type a few words first, then press 'Show me examples first' again. You can also add your own files or image addresses."; renderPreview(); return; }
+  if (!q) { $("trayNote").textContent = tr("Type a few words first, then press 'Show me examples first' again. You can also add your own files or image addresses."); renderPreview(); return; }
   if (S.previewFor === q && S.preview.length) return;
   S.previewFor = q;
   S.preview = [];
   const g = $("pgrid");
   g.replaceChildren(...Array.from({ length: 18 }, () => h("div", { class: "ptile skel", "aria-hidden": "true" })));
-  $("trayNote").textContent = "Looking at a few fast sources...";
+  $("trayNote").textContent = tr("Looking at a few fast sources...");
   try {
     const r = await api("/api/preview", { body: { query: q, sources: sourcesOn() } });
     if (S.previewFor !== q) return;
     S.preview = r.items;
-    const errs = Object.keys(r.errors || {});
-    $("trayNote").textContent = r.items.length ? `${r.items.length} quick picks. Mark the ones that show what you mean, or skip this and press Find.` + (errs.length ? ` (${errs.join(", ")} did not answer.)` : "")
-      : "No quick picks for these words. Add your own examples, or just press Find.";
+    $("trayNote").textContent = r.items.length ? tr(`${r.items.length} quick picks. Mark the ones that show what you mean, or skip this and press Find.`)
+      : tr("No quick picks for these words. Add your own examples, or just press Find.");
   } catch (e) {
-    $("trayNote").textContent = e.message;
+    $("trayNote").textContent = tr(e.message);
     S.previewFor = null;
   }
   renderPreview();
@@ -429,10 +508,10 @@ function renderPreview() {
 function renderChosen() {
   $("chosen").replaceChildren(...S.refs.map((r) => h("div", { class: "ref " + r.kind, title: r.kind === "pos" ? "Like this (click to switch)" : "Not this (click to switch)" },
     h("img", { src: u(`/api/refs/${r.id}/img`), alt: r.kind === "pos" ? "Example you like" : "Example you do not want", onclick: () => { r.kind = r.kind === "pos" ? "neg" : "pos"; renderChosen(); renderPreview(); } }),
-    h("span", { class: "badge" }, r.kind === "pos" ? "LIKE" : "NOT"),
+    h("span", { class: "badge" }, r.kind === "pos" ? "Like" : "Not"),
     ib("x", "Remove this example", () => { S.refs = S.refs.filter((x) => x !== r); renderChosen(); renderPreview(); }))));
   const n = S.refs.length;
-  $("exBtn").lastChild.textContent = n ? `Examples (${n})` : "Show me examples first";
+  $("exBtn").lastChild.textContent = tr(n ? `Examples (${n})` : "Show me examples first");
 }
 async function addRefFiles(files) {
   const list = [...files].filter((f) => f.type.startsWith("image/") || /\.(jpe?g|png|webp|gif|bmp|tiff?|avif)$/i.test(f.name));
@@ -503,26 +582,31 @@ function renderRun() {
   const r = S.cur;
   if (!r) return;
   if (r.library) { renderGridEmpty(); return; }
-  $("runQ").textContent = r.query || "Images from a page";
+  $("runQ").textContent = r.query || r.label || "";
   const msg = $("runMsg");
   let m = r.message || "";
   if (!m) {
-    if (r.state === "running") m = r.mode === "best" ? `Gathering ${fmt(r.staged)} good candidates, then keeping the best ${fmt(r.target)}.` : "Searching and checking images.";
+    if (r.state === "running" && r.all) m = "Taking every image of this page.";
+    else if (r.state === "running") m = r.mode === "best" ? `Gathering ${fmt(r.staged)} good candidates, then keeping the best ${fmt(r.target)}.` : "Searching and checking images.";
     else if (r.state === "interrupted") m = `Loupe was closed during this search. ${fmt(r.saved)} of ${fmt(r.target)} saved. Continue to finish it.`;
     else if (r.state === "done") m = `Saved all ${fmt(r.saved)} images.`;
   }
-  msg.textContent = m;
+  const c = S.st.clip || {}, waits = r.relevance === "waiting" && activeState(r.state) && /^Waiting for the matching/.test(m);
+  if (waits && c.total) m = `Waiting for the matching model: ${Math.floor(100 * c.done / c.total)}% downloaded, only this time.`;
+  $("uncheckedBtn").hidden = !(waits && c.total);
+  msg.textContent = tr(m);
   msg.className = "run-msg" + (r.state === "failed" ? " bad" : "");
   const pct = r.target ? Math.min(1, r.saved / r.target) : 0;
   const prog = $("progress");
   const gathering = r.mode === "best" && r.state === "running";
-  prog.classList.toggle("indet", r.state === "running" && r.saved === 0 && !r.staged);
+  prog.classList.toggle("indet", r.state === "running" && ((r.saved === 0 && !r.staged) || !!r.all));
   const shown = gathering ? Math.min(1, (r.staged + r.saved) / Math.max(1, Math.ceil(r.target * 2.5))) : pct;
   $("bar").style.transform = `scaleX(${shown})`;
   prog.setAttribute("aria-valuemax", String(r.target));
   prog.setAttribute("aria-valuenow", String(r.saved));
-  const secs = r.seconds ? ` in ${r.seconds < 90 ? r.seconds + " s" : Math.round(r.seconds / 60) + " min"}` : "";
-  $("runNums").textContent = `${STATE_WORD[r.state] || r.state} · ${fmt(r.saved)} of ${fmt(r.target)} saved${activeState(r.state) ? "" : secs}${r.mode === "best" ? " · Best mode" : ""}`;
+  const secs = r.seconds && r.state !== "queued" ? (r.seconds < 90 ? `${r.seconds} s` : `${Math.round(r.seconds / 60)} min`) : "";
+  $("runNums").textContent = [STATE_WORD[r.state] || r.state, (r.all && r.saved < r.target ? `${fmt(r.saved)} saved` : `${fmt(r.saved)} of ${fmt(r.target)} saved`),
+    activeState(r.state) ? "" : secs, r.mode === "best" ? "Best mode" : ""].filter(Boolean).map((x) => tr(x)).join(" · ");
   renderActions();
   renderDetails();
   renderGridEmpty();
@@ -544,7 +628,7 @@ function renderActions() {
   if (activeState(r.state)) a.push(btn("stop", "Stop", () => act("stop")));
   if ((r.state === "interrupted" || r.state === "stopped" || r.state === "failed") && r.saved < r.target) a.push(btn("play", "Continue", () => act("continue")));
   else if ((r.state === "done" || r.state === "exhausted") && r.saved < r.target) a.push(btn("plus", `Refill to ${fmt(r.target)}`, () => act("continue"), "btn ghost small", { title: "Find new images for the ones you removed" }));
-  if (!activeState(r.state)) {
+  if (!activeState(r.state) && !r.all) {
     const n = h("input", { type: "number", class: "more-in", min: "1", max: "10000", value: "25", "aria-label": "How many more" });
     a.push(h("span", { class: "set-inline" }, n, btn("plus", "Get more", async () => {
       const k = parseInt(n.value, 10);
@@ -622,9 +706,11 @@ function reuse(r) {
   const o = r.opts || {};
   $("q").value = o.query || r.query || "";
   $("without").value = (o.without || []).join(", ");
-  $("count").value = o.target || r.target;
+  $("count").value = o.all ? 50 : o.target || r.target;
   Object.assign(comp, { sources: o.sources || null, sites: o.sites || [], pages: o.pages || [], mode: o.mode || "fast", strictness: o.strictness || "normal",
-    min_w: o.min_w ?? 500, min_h: o.min_h ?? 500, orientation: o.orientation || "any", types: o.types || comp.types, animated: o.animated ?? true, skip_ai: o.skip_ai ?? true });
+    min_w: o.min_w ?? 500, min_h: o.min_h ?? 500, orientation: o.orientation || "any", types: o.types || comp.types, animated: o.animated ?? true, skip_ai: o.skip_ai ?? true,
+    subs: o.subs || [], boards: o.boards || [], free_only: !!o.free_only, similar: o.similar ?? true, skip_wm: o.skip_wm ?? true });
+  if (!o.query && comp.pages.length) { $("q").value = comp.pages.join(" "); comp.pages = []; comp.sources = null; S.all = !!o.all; $("count").value = o.all ? 50 : comp.target; }
   saveComp(); updateFindLabel(); updateToolLabels();
   $("q").focus();
   toast("The words and settings are back in the search box. Press Find to search again: images you already have are skipped.");
@@ -640,14 +726,17 @@ async function forget(r) {
 }
 function renderDetails() {
   const r = S.cur;
+  $("english").hidden = !r.english;
+  if (r.english) $("english").textContent = tr("Matched in English as: {}".replace("{}", r.english));
   const L = S.st.buckets;
   const rows = Object.entries(r.ledger || {}).filter(([, n]) => n > 0).sort((a, b) => (a[0] === "saved" ? -1 : b[0] === "saved" ? 1 : b[1] - a[1]));
   $("ledger").tBodies[0].replaceChildren(...(rows.length ? rows.map(([k, n]) => h("tr", { class: k === "saved" ? "saved" : "" }, h("td", {}, L[k] || k), h("td", {}, fmt(n))))
     : [h("tr", {}, h("td", {}, "Nothing checked yet."), h("td", {}, ""))]));
+  const over = !["running", "starting", "paused", "queued"].includes(r.state);
   const srcs = (r.sources || []).slice().sort((a, b) => b.saved - a.saved);
   $("srcs").replaceChildren(...srcs.map((s) => h("li", {},
     h("span", { class: "nm" }, h("span", { class: "dot " + (s.status === "error" ? "error" : s.status === "active" || s.status === "searching" ? "running" : s.status === "empty" ? "paused" : "done") }),
-      s.label, h("span", { class: "st" }, SRC_WORD[s.status] || s.status)),
+      s.label, h("span", { class: "st" }, over && ["paused", "waiting", "searching", "active"].includes(s.status) ? "finished" : SRC_WORD[s.status] || s.status)),
     h("span", { class: "ct" }, `${fmt(s.saved)} saved of ${fmt(s.tried)} tried`),
     s.error ? h("span", { class: "err" }, s.error) : null)));
 }
@@ -678,7 +767,7 @@ function tileFor(im, fresh) {
   if (t) return t;
   t = h("button", { type: "button", class: "tile" + (fresh ? " new" : ""), "aria-pressed": "false", "data-id": im.id,
     "aria-label": `${im.title || "Image"} from ${im.source}, ${im.w} by ${im.h}` },
-  h("img", { src: u(`/api/thumb/${im.id}`), alt: "", loading: "lazy", decoding: "async", draggable: "false" }),
+  h("img", { src: thumbOf(im), alt: "", loading: "lazy", decoding: "async", draggable: "false" }),
   h("span", { class: "tick", "aria-hidden": "true" }));
   t.querySelector(".tick").innerHTML = svg("check");
   tiles.set(im.id, t);
@@ -800,14 +889,25 @@ $("grid").addEventListener("keydown", (e) => {
   const go = (k) => { showIndex(Math.max(0, Math.min(S.images.length - 1, k)))?.focus(); };
   if (e.key === "ArrowRight") { e.preventDefault(); go(idx + 1); }
   else if (e.key === "ArrowLeft") { e.preventDefault(); go(idx - 1); }
-  else if (e.key === "Delete") { e.preventDefault(); removeImages(S.sel.size ? [...S.sel] : [+t.dataset.id]); }
+  else if (e.key === "Home") { e.preventDefault(); go(0); }
+  else if (e.key === "End") { e.preventDefault(); go(S.images.length - 1); }
+  else if (e.key === "ArrowDown" || e.key === "ArrowUp") {  // the picture above or below, by place
+    e.preventDefault();
+    const k = ROWS.findIndex((r) => r.cells.some(([x]) => x.id === +t.dataset.id)), to = ROWS[k + (e.key === "ArrowDown" ? 1 : -1)];
+    if (!to) return;
+    const mid = t.offsetLeft + t.offsetWidth / 2;
+    let x = 0, pick = to.cells[0][0];
+    for (const [im, w] of to.cells) { pick = im; x += w + 4; if (x >= mid) break; }
+    go(tileIndex(pick.id));
+  } else if (e.key === "Delete") { e.preventDefault(); removeImages(S.sel.size ? [...S.sel] : [+t.dataset.id]); }
   else if (e.key === " " ) { e.preventDefault(); const id = +t.dataset.id; S.sel.has(id) ? S.sel.delete(id) : S.sel.add(id); S.anchor = id; renderSel(); }
 });
 function renderSel() {
   for (const [id, t] of tiles) t.setAttribute("aria-pressed", String(S.sel.has(id)));
   $("grid").classList.toggle("selecting", S.sel.size > 0);
   $("selbar").hidden = S.sel.size === 0;
-  $("selCount").textContent = `${fmt(S.sel.size)} selected`;
+  $("selCount").textContent = tr(`${fmt(S.sel.size)} selected`);
+  $("selRemove").hidden = ![...S.sel].some((i) => i > 0);
 }
 $("selClear").addEventListener("click", () => { S.sel.clear(); renderSel(); });
 $("selRemove").addEventListener("click", () => removeImages([...S.sel]));
@@ -820,7 +920,14 @@ $("selZip").addEventListener("click", async () => {
   } catch (e) { c(); fail(e); }
 });
 
+async function copyFiles(ids) {
+  if (!ids.length) return;
+  try { const r = await api("/api/images/copy-files", { body: { ids } }); toast(r.count === 1 ? "The file is copied. Paste it in a folder or a chat." : `${fmt(r.count)} files are copied. Paste them in a folder or a chat.`); } catch (e) { fail(e); }
+}
+$("selCopy").addEventListener("click", () => copyFiles([...S.sel]));
+
 async function removeImages(ids) {
+  ids = ids.filter((i) => i > 0);
   if (!ids.length) return;
   try {
     const r = await api("/api/images/remove", { body: { ids } });
@@ -832,7 +939,7 @@ async function removeImages(ids) {
     for (const id of gone) { tiles.delete(id); S.sel.delete(id); }
     if (S.cur && !S.cur.library) { S.cur.saved = Math.max(0, S.cur.saved - gone.size); renderRun(); }
     layoutGrid(); renderSel(); loadRuns();
-    toast(`Removed ${fmt(gone.size)} image${gone.size === 1 ? "" : "s"}. It will not be found again.`, { ms: 9000, action: { label: "Undo", fn: async () => {
+    toast(gone.size === 1 ? "Removed 1 image. It will not be found again." : `Removed ${fmt(gone.size)} images. They will not be found again.`, { ms: 9000, action: { label: "Undo", fn: async () => {
       try {
         await api("/api/images/restore", { body: { ids: [...gone] } });
         if (S.cur && S.cur.library) await searchLibrary($("libQ").value);
@@ -855,8 +962,15 @@ async function openLibrary() {
   $("libQ").focus();
   await searchLibrary($("libQ").value);
 }
+function renderPcWords() {
+  const p = S.st.pcwords || {}, on = !!S.st.settings.pc_words, folders = S.st.settings.pc_folders || [];
+  $("libPc").checked = on;
+  $("libPcTxt").textContent = !on ? "" : !folders.length ? tr("Add a folder in Settings, under Duplicates, to search the pictures on this PC.")
+    : p.status === "reading" && p.done < p.total ? tr(`Looking at your pictures: ${fmt(p.done)} of ${fmt(p.total)}`) : p.status === "waiting" ? tr("Getting ready to look at your pictures") : p.status === "failed" ? tr("Loupe could not look at your pictures.") : "";
+}
 async function searchLibrary(q) {
   q = (q || "").trim();
+  renderPcWords();
   try {
     const r = await api(`/api/library?q=${encodeURIComponent(q)}&limit=600`);
     if (!S.cur || !S.cur.library) return;
@@ -867,11 +981,11 @@ async function searchLibrary(q) {
     vSync();
     S.byId = new Map(S.images.map((i) => [i.id, i]));
     S.sel.clear(); renderSel();
-    $("libCount").textContent = r.searched ? `${fmt(S.images.length)} match${S.images.length === 1 ? "" : "es"}, closest first` : `${fmt(S.images.length)} most recent images`;
+    $("libCount").textContent = tr(!r.searched ? `${fmt(S.images.length)} most recent images` : S.images.length === 1 ? "1 match" : `${fmt(S.images.length)} matches, closest first`);
     $("main").scrollTop = 0;
     layoutGrid();
     renderGridEmpty();
-  } catch (e) { $("libCount").textContent = e.message; }
+  } catch (e) { $("libCount").textContent = tr(e.message); }
 }
 
 // ---------------------------------------------------------------- viewer
@@ -890,7 +1004,7 @@ function vSync() {
   const k = tileIndex(S.viewerId);
   if (k >= 0) {
     S.viewer = k;
-    $("vPos").textContent = `${fmt(k + 1)} of ${fmt(S.images.length)}`;
+    $("vPos").textContent = tr(`${fmt(k + 1)} of ${fmt(S.images.length)}`);
     $("vPrev").disabled = k === 0;
     $("vNext").disabled = k === S.images.length - 1;
   } else if (!S.images.length) closeViewer();
@@ -921,15 +1035,16 @@ function drawViewer() {
   const img = $("vImg");
   img.src = u(`/api/img/${im.id}`);
   img.alt = im.title || `Image ${S.viewer + 1}`;
-  $("vPos").textContent = `${fmt(S.viewer + 1)} of ${fmt(S.images.length)}`;
+  $("vPos").textContent = tr(`${fmt(S.viewer + 1)} of ${fmt(S.images.length)}`);
+  document.querySelector("[data-va=remove]").hidden = im.id < 0;
   $("vTitle").textContent = im.title || (im.path || "").split(/[\\/]/).pop();
   const rows = [["Size", `${fmt(im.w)} x ${fmt(im.h)}`], ["File", `${(im.path || "").split(/[\\/]/).pop()} (${sizeText(im.bytes)})`],
     ["Source", im.source], ["Licence", im.license], ["Author", im.author], ["Match score", im.score ? im.score.toFixed(2) : ""]];
   const kids = [];
-  for (const [k, v] of rows) if (v) kids.push(h("dt", {}, k), h("dd", {}, v));
+  for (const [k, v] of rows) if (v) kids.push(h("dt", {}, k), h("dd", {}, raw(v)));
   const link = (label, href) => {
     if (!/^https?:\/\//i.test(href || "")) return null;
-    return [h("dt", {}, label), h("dd", {}, h("a", { href, target: "_blank", rel: "noopener noreferrer" }, href.replace(/^https?:\/\/(www\.)?/, "").slice(0, 60), " ", h("span", { class: "i", "data-i": "ext" })))];
+    return [h("dt", {}, label), h("dd", {}, h("a", { href, target: "_blank", rel: "noopener noreferrer" }, raw(href.replace(/^https?:\/\/(www\.)?/, "").slice(0, 60)), " ", h("span", { class: "i", "data-i": "ext" })))];
   };
   kids.push(...(link("Page", im.page) || []), ...(link("Image", im.url) || []));
   $("vInfo").replaceChildren(...kids);
@@ -987,7 +1102,7 @@ async function viewerAction(a, b) {
         closeViewer();
         $("q").value = S.cur?.library ? ($("libQ").value.trim()) : (S.cur?.opts?.query || S.cur?.query || "");
         openTray();
-        $("trayNote").textContent = "This image is now an example. Change the words if you like, then press Find.";
+        $("trayNote").textContent = tr("This image is now an example. Change the words if you like, then press Find.");
         $("findBtn").focus();
       } else flash(b, "Added");
     } else if (a === "remove") {
@@ -997,7 +1112,7 @@ async function viewerAction(a, b) {
 }
 function flash(b, txt) {
   const old = b.lastChild.textContent;
-  b.lastChild.textContent = txt;
+  b.lastChild.textContent = tr(txt);
   setTimeout(() => { b.lastChild.textContent = old; }, 1200);
 }
 async function copyText(t) {
@@ -1029,13 +1144,25 @@ function renderSettings() {
   const sel = (id, label, value, opts, help) => h("div", { class: "set-row" }, h("label", { class: "label", for: id }, label),
     h("select", { id }, opts.map(([v, t]) => h("option", { value: v, selected: String(v) === String(value) }, t))), help ? h("p", { class: "help" }, help) : null);
   const chk = (id, label, value, help) => h("div", { class: "set-row" }, h("label", { class: "check" }, h("input", { type: "checkbox", id, checked: !!value }), label), help ? h("p", { class: "help" }, help) : null);
+  const signFile = s.signin && s.signin !== "firefox" ? s.signin : "";
+  const signRow = h("div", { class: "set-row" }, h("label", { class: "label", for: "s_sign" }, "Sign-in for pages you add"),
+    h("select", { id: "s_sign", onchange: () => { $("s_signFile").parentNode.hidden = $("s_sign").value !== "file"; } },
+      [["", "None"], ["firefox", "Use my sign-ins from Firefox"], ["file", "Use a cookies.txt file"]].map(([v, t]) => h("option", { value: v, selected: v === (signFile ? "file" : s.signin || "") }, t))),
+    h("div", { class: "set-inline", hidden: !signFile }, h("input", { type: "text", id: "s_signFile", value: signFile, placeholder: "C:\\Users\\you\\Downloads\\cookies.txt", "aria-label": "The cookies.txt file", spellcheck: "false" }),
+      S.st.can_pick_folder ? btn("folder", "Browse", async () => { try { const r = await api("/api/pick-file", { body: {} }); if (r.path) $("s_signFile").value = r.path; } catch (e) { fail(e); } }) : null),
+    h("p", { class: "help" }, "Some pages only show their images after you sign in: Instagram, Facebook, X, private Pinterest boards. Sign in there with Firefox and choose it here, or save a cookies.txt with a browser extension. Only used for pages you add, never sent anywhere else."));
   const defSrc = new Set(s.sources || S.st.sources.filter((x) => x.default).map((x) => x.key));
   const clearBtn = btn("trash", "Forget removed images and forgotten searches", async (e) => {
     const b = e.currentTarget;
-    if (!b.dataset.armed) { b.dataset.armed = "1"; b.lastChild.textContent = "Click again to forget them"; setTimeout(() => { delete b.dataset.armed; b.lastChild.textContent = "Forget removed images and forgotten searches"; }, 4000); return; }
+    if (!b.dataset.armed) { b.dataset.armed = "1"; b.lastChild.textContent = tr("Click again to forget them"); setTimeout(() => { delete b.dataset.armed; b.lastChild.textContent = tr("Forget removed images and forgotten searches"); }, 4000); return; }
     try { await api("/api/history/clear", { body: {} }); toast("Done. Those images may be found again."); } catch (err) { fail(err); }
   }, "btn ghost small danger");
   f.replaceChildren(
+    h("fieldset", { class: "set-group" }, h("legend", {}, "Loupe"),
+      h("div", { class: "set-row" }, h("label", { class: "label", for: "s_lang" }, "Language"),
+        h("select", { id: "s_lang" }, h("option", { value: "", selected: !s.lang }, "The language of Windows"),
+          [["en", "English"], ["es", "Español"], ["fr", "Français"], ["de", "Deutsch"], ["nl", "Nederlands"], ["pt", "Português"], ["zh", "简体中文"], ["ja", "日本語"], ["ru", "Русский"]].map(([v, t]) => h("option", { value: v, selected: v === s.lang }, raw(t))))),
+      chk("s_upd", "Tell me when there is a new version", s.updates, "Asks GitHub once a day. Nothing is installed by itself.")),
     h("fieldset", { class: "set-group" }, h("legend", {}, "Saving"),
       outRow,
       text("s_tpl", "File names", s.name_template, "{query} is your words, {n} the number (001, 002...). You can also use {source}, {date}, {w} and {h}."),
@@ -1057,7 +1184,9 @@ function renderSettings() {
       text("s_workers", "Downloads at once", s.workers, "32 is a good number. More is faster on a fast line; a site that asks Loupe to slow down gets fewer at once.", { inputmode: "numeric" }),
       h("div", { class: "set-row" }, h("label", { class: "label", for: "s_blocked" }, "Never download from these sites"),
         h("textarea", { id: "s_blocked", spellcheck: "false" }, (s.blocked || []).join("\n")), h("p", { class: "help" }, "One site per line. Stock photo sites with watermarks are here by default.")),
-      chk("s_searx", "Start SearXNG with Loupe when it is installed", s.start_searxng, "Adds about 100 more search engines.")),
+      chk("s_tr", "Understand words in every language", s.translate, "The matching model only knows English. Loupe asks the free service MyMemory for the English words, once per search. Only the words are sent."),
+      signRow,
+      S.st.searxng === "absent" ? null : chk("s_searx", "Start SearXNG with Loupe when it is installed", s.start_searxng, "Adds about 100 more search engines.")),
     h("div", { class: "set-actions" }, h("button", { type: "submit", class: "btn primary" }, "Save settings"), h("span", { class: "muted small", id: "setMsg", role: "status" })));
   paintIcons(f);
   f.onsubmit = async (e) => {
@@ -1065,17 +1194,20 @@ function renderSettings() {
     const patch = {
       out_dir: $("s_out").value.trim(), name_template: $("s_tpl").value.trim(), write_info: $("s_info").checked, near_dup: $("s_near").value,
       pc_folders: pc, safe: $("s_safe").checked, workers: parseInt($("s_workers").value, 10), blocked: $("s_blocked").value.split(/\s+/).filter(Boolean),
-      start_searxng: $("s_searx").checked, save_format: $("s_fmt").value, sources: [...f.querySelectorAll("[data-src]")].filter((c) => c.checked).map((c) => c.dataset.src),
+      lang: $("s_lang").value, updates: $("s_upd").checked, translate: $("s_tr").checked, signin: $("s_sign").value === "file" ? $("s_signFile").value.trim() : $("s_sign").value,
+      start_searxng: $("s_searx") ? $("s_searx").checked : s.start_searxng, save_format: $("s_fmt").value, sources: [...f.querySelectorAll("[data-src]")].filter((c) => c.checked).map((c) => c.dataset.src),
     };
-    if (!patch.name_template.includes("{n}")) { $("setMsg").textContent = "The file name must contain {n} so every file gets its own number."; $("s_tpl").setAttribute("aria-invalid", "true"); $("s_tpl").focus(); return; }
-    if (!/^[a-zA-Z]:[\\/]|^\\\\/.test(patch.out_dir)) { $("setMsg").textContent = "Choose a full folder path, like C:\\Users\\you\\Pictures\\Loupe."; $("s_out").setAttribute("aria-invalid", "true"); $("s_out").focus(); return; }
-    if (!(patch.workers >= 1 && patch.workers <= 64)) { $("setMsg").textContent = "Downloads at once must be a number from 1 to 64."; $("s_workers").focus(); return; }
+    if (!patch.name_template.includes("{n}")) { $("setMsg").textContent = tr("The file name must contain {n} so every file gets its own number."); $("s_tpl").setAttribute("aria-invalid", "true"); $("s_tpl").focus(); return; }
+    if (!/^[a-zA-Z]:[\\/]|^\\\\/.test(patch.out_dir)) { $("setMsg").textContent = tr("Choose a full folder path, like C:\\Users\\you\\Pictures\\Loupe."); $("s_out").setAttribute("aria-invalid", "true"); $("s_out").focus(); return; }
+    if (!(patch.workers >= 1 && patch.workers <= 64)) { $("setMsg").textContent = tr("Downloads at once must be a number from 1 to 64."); $("s_workers").focus(); return; }
     f.querySelectorAll("[aria-invalid]").forEach((x) => x.removeAttribute("aria-invalid"));
     try {
+      const was = S.st.settings.lang || "";
       S.st.settings = await api("/api/settings", { body: patch });
+      if (was !== S.st.settings.lang) { location.reload(); return; }
       comp.sources = null; saveComp(); updateToolLabels();
-      $("setMsg").textContent = "Saved.";
-    } catch (err) { $("setMsg").textContent = err.message; }
+      $("setMsg").textContent = tr("Saved.");
+    } catch (err) { $("setMsg").textContent = tr(err.message); }
   };
 }
 
@@ -1113,8 +1245,13 @@ function connect() {
     if (rr && !rr.cover) { rr.cover = d.id; renderRail(); }
   });
   es.addEventListener("clip", (e) => { S.st.clip = JSON.parse(e.data); renderStatus(); });
+  es.addEventListener("update", (e) => { S.st.update = JSON.parse(e.data); renderStatus(); });
+  es.addEventListener("pcwords", (e) => {
+    const was = S.st.pcwords?.status; S.st.pcwords = JSON.parse(e.data); renderStatus(); renderPcWords();
+    if (was === "reading" && S.st.pcwords.status === "ready" && S.cur?.library && $("libQ").value.trim() && !S.sel.size && $("viewer").hidden) searchLibrary($("libQ").value);
+  });
   es.addEventListener("index", (e) => { S.st.index = JSON.parse(e.data); renderStatus(); });
-  es.addEventListener("searxng", (e) => { S.st.searxng = JSON.parse(e.data).status; renderStatus(); updateToolLabels(); });
+  es.addEventListener("searxng", (e) => { S.st.searxng = JSON.parse(e.data).status; if (S.st.searxng === "absent") S.st.sources = S.st.sources.filter((s) => s.key !== "searxng"); renderStatus(); updateToolLabels(); });
   es.onopen = () => { if (S.lostConn) { S.lostConn(); S.lostConn = null; loadRuns(); if (S.cur) openRun(S.cur.id); } };
   es.onerror = () => { if (!S.lostConn) S.lostConn = toast("Lost the connection to Loupe. Trying again...", { bad: true, ms: 600000 }); };
 }
@@ -1127,6 +1264,7 @@ document.addEventListener("keydown", (e) => {
     else if (e.key === "ArrowLeft") { e.preventDefault(); $("vPrev").click(); }
     else if (e.key === "ArrowRight") { e.preventDefault(); $("vNext").click(); }
     else if (e.key === "Delete") { e.preventDefault(); viewerAction("remove"); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && !String(getSelection())) { e.preventDefault(); viewerAction("copy", document.querySelector("[data-va=copy]")); }
     else if (e.key.toLowerCase() === "e" && !e.ctrlKey) viewerAction("example", document.querySelector("[data-va=example]"));
     else if (e.key.toLowerCase() === "o" && !e.ctrlKey) viewerAction("reveal");
     else if (e.key === "Tab") { // keep focus in the viewer
@@ -1142,6 +1280,7 @@ document.addEventListener("keydown", (e) => {
     if ($("rail").classList.contains("open")) { closeRail(); $("menuBtn").focus(); return; }
     if (S.sel.size) { S.sel.clear(); renderSel(); return; }
   }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && !typing && S.sel.size && S.view === "run" && !String(getSelection())) { e.preventDefault(); copyFiles([...S.sel]); }
   if (e.key === "/" && !typing) { e.preventDefault(); $("q").focus(); $("q").select(); }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && !typing && S.view === "run") { e.preventDefault(); S.images.forEach((i) => S.sel.add(i.id)); renderSel(); }
 });
@@ -1150,8 +1289,22 @@ document.addEventListener("paste", (e) => {
   if (items.length) { e.preventDefault(); addRefFiles(items); return; }
   const tx = e.clipboardData?.getData("text") || "";
   const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName);
-  if (!typing && /^https?:\/\/\S+$/i.test(tx.trim())) { e.preventDefault(); addRefUrl(tx.trim()); }
+  if (!typing && isPage(tx)) { e.preventDefault(); if (!$("tray").hidden) addRefUrl(tx.trim()); else pageDropped(tx); }
 });
+// An address that is pasted or dropped anywhere goes into the search box.
+function pageDropped(tx) {
+  if (S.view === "settings") return;
+  if (isMulti()) $("multiBtn").click();
+  $("q").value = tx.trim().replace(/\s+/g, " ");
+  S.all = undefined;
+  setErr(""); updateFindLabel(); $("findBtn").focus();
+}
+["dragover", "drop"].forEach((ev) => document.addEventListener(ev, (e) => {
+  const types = e.dataTransfer ? [...e.dataTransfer.types] : [];
+  if (types.includes("Files") || !types.includes("text/uri-list") || /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
+  e.preventDefault();
+  if (ev === "drop") { const l = e.dataTransfer.getData("text/uri-list").split(/\r?\n/).find((x) => isPage(x)); if (l && !l.startsWith(location.origin)) pageDropped(l); }
+}));
 ["dragover", "drop"].forEach((ev) => document.addEventListener(ev, (e) => {
   if (!e.dataTransfer || ![...e.dataTransfer.types].includes("Files")) return;
   e.preventDefault();
@@ -1160,22 +1313,32 @@ document.addEventListener("paste", (e) => {
 
 // ---------------------------------------------------------------- wire up
 async function init() {
+  trPage();
   paintIcons();
   $("menuBtn").innerHTML = svg("menu");
   $("vPrev").innerHTML = svg("left");
   $("vNext").innerHTML = svg("right");
   $("vClose").innerHTML = svg("x");
   try { S.st = await api("/api/state"); }
-  catch (e) { document.body.replaceChildren(h("p", { class: "field-error" }, "Loupe could not load: " + e.message)); return; }
+  catch (e) { document.body.replaceChildren(h("p", { class: "field-error" }, `Loupe could not load: ${e.message}`)); return; }
   S.runs = S.st.runs;
   renderRail(); renderStatus();
   $("count").value = comp.target;
   updateFindLabel(); updateToolLabels();
   $("tryChips").replaceChildren(...["brutalist concrete architecture", "film photography portraits", "cozy reading nook", "cyberpunk city night", "watercolor botanical"].map((t) =>
-    h("button", { type: "button", class: "chip", onclick: () => { $("q").value = t; $("q").focus(); } }, t)));
+    h("button", { type: "button", class: "chip", onclick: () => { $("q").value = tr(t); updateFindLabel(); $("q").focus(); } }, t)));
   $("composer").addEventListener("submit", startRun);
-  $("count").addEventListener("input", () => { $("count").removeAttribute("aria-invalid"); setErr(""); updateFindLabel(); });
-  document.querySelectorAll("[data-count]").forEach((c) => c.addEventListener("click", () => { $("count").value = c.dataset.count; $("count").removeAttribute("aria-invalid"); setErr(""); updateFindLabel(); }));
+  $("allBtn").addEventListener("click", () => { S.all = S.all === false ? undefined : false; updateFindLabel(); });
+  $("firstRetry").addEventListener("click", retryModel);
+  $("uncheckedBtn").addEventListener("click", () => act("unchecked"));
+  $("libPc").addEventListener("change", async () => {
+    try {
+      S.st.settings = await api("/api/settings", { body: { pc_words: $("libPc").checked } });
+      renderPcWords(); searchLibrary($("libQ").value);
+    } catch (e) { $("libPc").checked = !$("libPc").checked; fail(e); }
+  });
+  $("count").addEventListener("input", () => { S.all = false; $("count").removeAttribute("aria-invalid"); setErr(""); updateFindLabel(); });
+  document.querySelectorAll("[data-count]").forEach((c) => c.addEventListener("click", () => { S.all = false; $("count").value = c.dataset.count; $("count").removeAttribute("aria-invalid"); setErr(""); updateFindLabel(); }));
   document.querySelectorAll(".seg-b[data-mode]").forEach((b) => b.addEventListener("click", () => { comp.mode = b.dataset.mode; saveComp(); updateToolLabels(); }));
   $("sourcesBtn").addEventListener("click", () => togglePop("sourcesBtn", "sourcesPop", renderSources));
   $("filtersBtn").addEventListener("click", () => togglePop("filtersBtn", "filtersPop", renderFilters));
@@ -1183,7 +1346,7 @@ async function init() {
   $("refFiles").addEventListener("change", (e) => { addRefFiles(e.target.files); e.target.value = ""; });
   $("refUrlBtn").addEventListener("click", () => addRefUrl($("refUrl").value));
   $("refUrl").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addRefUrl($("refUrl").value); } });
-  $("q").addEventListener("input", () => { setErr(""); $("q").removeAttribute("aria-invalid"); });
+  $("q").addEventListener("input", () => { setErr(""); if (!isPage($("q").value)) S.all = undefined; updateFindLabel(); $("q").removeAttribute("aria-invalid"); });
   $("libBtn").addEventListener("click", () => openLibrary());
   let libTimer;
   $("libQ").addEventListener("input", () => { clearTimeout(libTimer); libTimer = setTimeout(() => searchLibrary($("libQ").value), 350); });
@@ -1201,7 +1364,7 @@ async function init() {
     $("qMulti").hidden = !on;
     $("qWrap").hidden = on;
     $("multiBtn").setAttribute("aria-expanded", String(on));
-    $("multiBtn").textContent = on ? "One search" : "Several searches";
+    $("multiBtn").textContent = tr(on ? "One search" : "Several searches");
     $("qLabel").setAttribute("for", on ? "qMulti" : "q");
     if (on && !$("qMulti").value && $("q").value.trim()) $("qMulti").value = $("q").value.trim() + "\n";
     if (!on && multiLines().length) $("q").value = multiLines()[0];
@@ -1210,7 +1373,7 @@ async function init() {
   });
   $("qMulti").addEventListener("input", () => { setErr(""); $("qMulti").removeAttribute("aria-invalid"); updateFindLabel(); });
   $("qMulti").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); startRun(); } });
-  $("newBtn").addEventListener("click", () => { S.cur = null; renderRail(); show("home"); $("q").value = ""; $("without").value = ""; S.refs = []; renderChosen(); closeTray(); $("q").focus(); });
+  $("newBtn").addEventListener("click", () => { S.cur = null; renderRail(); show("home"); $("q").value = ""; $("without").value = ""; S.refs = []; S.all = undefined; updateFindLabel(); renderChosen(); closeTray(); $("q").focus(); });
   $("settingsBtn").addEventListener("click", () => { renderSettings(); show("settings"); $("setH").focus?.(); });
   $("setClose").addEventListener("click", () => show(S.cur ? "run" : "home"));
   $("detailsBtn").addEventListener("click", () => { const d = $("details"); d.hidden = !d.hidden; $("detailsBtn").setAttribute("aria-expanded", String(!d.hidden)); });

@@ -128,3 +128,88 @@ class LocalIndex:
         with self._lock:
             self.shas.add(sha)
             self.hashes = np.append(self.hashes, np.int64(ph))
+
+
+class PcWords:
+    """Reads what is on the pictures of this PC, so they can be found by describing them. Off until the user asks for it."""
+
+    def __init__(self, store, clip, index, busy=lambda: False, on_progress=None):
+        self.store, self.clip, self.index, self.busy = store, clip, index, busy
+        self.on_progress = on_progress or (lambda d: None)
+        self.state = {"status": "off", "done": 0, "total": 0}
+        self._stop, self._thread, self._lock = threading.Event(), None, threading.Lock()
+        self._again = False
+        self.version = 0  # goes up when there is something new to search
+
+    def start(self):
+        with self._lock:
+            self._again = True  # a run that is busy starts over, so it also sees new folders
+            self._stop.clear()
+            if self._thread and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def _loop(self):
+        while True:
+            with self._lock:
+                if not self._again or self._stop.is_set():
+                    self._thread = None
+                    return
+                self._again = False
+            self._run()
+
+    def _tell(self, **k):
+        self.state.update(k)
+        self.on_progress(dict(self.state))
+
+    def _open(self, path):
+        try:
+            with imaging.Image.open(path) as im:
+                w, h = im.size
+                if w * h > imaging.MAX_PIXELS:
+                    return None
+                if (im.getexif().get(0x0112) or 1) > 4:
+                    w, h = h, w
+                im.draft("RGB", (448, 448))
+                im.seek(0)
+                im = imaging.ImageOps.exif_transpose(im).convert("RGB")
+                im.thumbnail((448, 448))
+                return im, w, h
+        except Exception:
+            return None
+
+    def _run(self):
+        self._tell(status="waiting", done=0, total=0)
+        while not self._stop.is_set() and (not self.clip.ready or self.index.state["status"] in ("scanning", "indexing")):
+            if self.clip.status == "off":
+                self.clip.start()
+            self._stop.wait(0.5)
+        self.store.x("delete from pcwords where path not in (select path from localfiles)")
+        todo = [(r["path"], r["mtime"]) for r in self.store.q(
+            "select l.path, l.mtime from localfiles l left join pcwords p on p.path=l.path where l.sha is not null and (p.path is null or p.mtime is not l.mtime) order by l.mtime desc")]
+        self.version += 1
+        self._tell(status="reading", total=len(todo))
+        with ThreadPoolExecutor(4) as ex:
+            for k in range(0, len(todo), 16):
+                while self.busy() and not self._stop.wait(1):
+                    pass  # a search comes first
+                if self._stop.is_set() or self._again:
+                    break
+                part = todo[k:k + 16]
+                got = list(ex.map(lambda t: self._open(t[0]), part))
+                good = [g for g in got if g]
+                try:
+                    embs = iter(self.clip.image_emb([g[0] for g in good]) if good else [])
+                except Exception as e:
+                    print(f"reading the PC pictures stopped: {type(e).__name__}: {e}", flush=True)
+                    self._tell(status="failed")
+                    return
+                self.store.xmany("insert or replace into pcwords(path, mtime, w, h, emb) values(?,?,?,?,?)",
+                                 [(p, m, g[1], g[2], next(embs).astype(np.float32).tobytes()) if g else (p, m, 0, 0, None) for (p, m), g in zip(part, got)])
+                self.version += 1
+                self._tell(done=min(len(todo), k + 16))
+        self._tell(status="off" if self._stop.is_set() else "ready")

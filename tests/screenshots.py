@@ -13,7 +13,7 @@ DOCS = os.path.join(os.path.dirname(__file__), "..", "docs")
 os.makedirs(DOCS, exist_ok=True)
 
 with sync_playwright() as p:
-    b = p.chromium.launch(headless=True)
+    b = p.chromium.launch(headless=True, channel="msedge")
     ctx = b.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=1, bypass_csp=True)
     page = ctx.new_page()
     errors = []

@@ -1,23 +1,126 @@
-"""CLIP ViT-L/14: image and text embeddings for relevance, examples and look-alike duplicates."""
+"""CLIP ViT-L/14: image and text embeddings for relevance, examples and look-alike duplicates.
+
+Runs on ONNX Runtime with DirectML, so any graphics card works (NVIDIA, AMD, Intel) and a PC without one uses the processor.
+"""
+import hashlib
 import os
 import shutil
 import threading
+import time
+import urllib.error
+import urllib.request
 
 import numpy as np
+from PIL import Image
 
-MODEL = "openai/clip-vit-large-patch14"
-from .store import HOME
-LOCAL = HOME / "data" / "model"  # shared by test data folders too
+from .english import readings
+from .store import APP, MODEL_DIR
+from .tokens import Tokens
+
+LOCAL = MODEL_DIR
+REV = "c307790166907339eed5a9a53a249af534102536"
+HOSTS = [f"https://{h}/Xenova/clip-vit-large-patch14/resolve/{REV}/" for h in ("huggingface.co", "hf-mirror.com")]
+FILES = {  # name: (bytes, SHA-256). Same weights as openai/clip-vit-large-patch14, half precision.
+    "tokenizer.json": (2224081, "72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85"),
+    "onnx/text_model_fp16.onnx": (247784246, "643d385d6adbc4b9067f3f94384cc63a8409accb1bfd414496d17df84b161032"),
+    "onnx/vision_model_fp16.onnx": (608690866, "6e6b9e280b73bdc432b6c3b1c05f33596bbe5570f6825f1174eaa207fc1d22dc"),
+}
+TOTAL = sum(n for n, _ in FILES.values())
+MEAN = np.array([0.48145466, 0.4578275, 0.40821073], np.float32)
+STD = np.array([0.26862954, 0.26130258, 0.27577711], np.float32)
+
+
+def missing():
+    """Files of the model that are not here yet. A finished file has its real name only after its checksum was right."""
+    return [f for f, (n, _) in FILES.items() if not (LOCAL / f).is_file() or (LOCAL / f).stat().st_size != n]
+
+
+def fetch_model(progress, stop=lambda: False, hosts=None, tries=8):
+    """Downloads what is missing. Goes on where it stopped, checks every file, and tries the second address when the first fails."""
+    hosts = hosts or HOSTS
+    todo = missing()
+    have = TOTAL - sum(FILES[f][0] for f in todo)
+    need = sum(FILES[f][0] for f in todo)
+    LOCAL.mkdir(parents=True, exist_ok=True)
+    if todo and shutil.disk_usage(LOCAL).free < need + 300 * 1048576:
+        raise OSError(f"The matching model needs {need // 1048576 + 300} MB of free space on the drive of {LOCAL}")
+    for f in todo:
+        size, sha = FILES[f]
+        out, part = LOCAL / f, LOCAL / (f + ".part")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fails = 0
+        while True:
+            got = part.stat().st_size if part.exists() else 0
+            if got > size:
+                part.unlink()
+                got = 0
+            try:
+                if got < size:
+                    head = {"User-Agent": "Loupe"}
+                    if got:
+                        head["Range"] = f"bytes={got}-"
+                    with urllib.request.urlopen(urllib.request.Request(hosts[fails % len(hosts)] + f, headers=head), timeout=30) as r:
+                        if got and r.status != 206:
+                            got = 0
+                        with open(part, "ab" if got else "wb") as fh:
+                            while b := r.read(1 << 18):
+                                if stop():
+                                    return False
+                                got += len(b)
+                                if got > size:
+                                    raise ValueError("more data than expected")
+                                fh.write(b)
+                                progress(have + got, TOTAL)
+                if got < size:
+                    raise OSError("the connection ended too early")
+                h = hashlib.sha256()
+                with open(part, "rb") as fh:
+                    while b := fh.read(1 << 20):
+                        h.update(b)
+                if h.hexdigest() != sha:
+                    part.unlink()
+                    raise ValueError("the downloaded file was damaged")
+                os.replace(part, out)
+                have += size
+                break
+            except (OSError, ValueError, urllib.error.URLError) as e:
+                fails += 1
+                if fails >= tries or stop():
+                    raise
+                print(f"model download: {type(e).__name__}: {e}, trying again", flush=True)
+                time.sleep(min(20, 1.5 ** fails))
+    return True
+
+
+def prepare(im):
+    """Pixels the way the model was trained: shortest side 224, the middle square, its own mean and spread."""
+    im = im if im.mode == "RGB" else im.convert("RGB")
+    w, h = im.size
+    k = 224 / min(w, h)
+    im = im.resize((224, max(224, int(h * k))) if w <= h else (max(224, int(w * k)), 224), Image.BICUBIC)
+    w, h = im.size
+    x, y = (w - 224) // 2, (h - 224) // 2
+    return ((np.asarray(im.crop((x, y, x + 224, y + 224)), np.float32) / 255 - MEAN) / STD).transpose(2, 0, 1)
+
+
+PROBE = "a photo of a red car"  # look.npz has the right answer
+
+
+def probe_picture():
+    """A picture made by arithmetic, to check that this PC's graphics driver gives the right answer."""
+    y, x = np.mgrid[0:224, 0:224]
+    return Image.fromarray(np.stack([(x * 5 + y) % 256, (x * y // 30) % 256, ((x // 28 + y // 28) % 2) * 255], -1).astype(np.uint8))
 
 
 class Clip:
     def __init__(self, on_status=None):
-        self.status = "off"
-        self.detail = ""
-        self.model = None
-        self.proc = None
-        self.device = "cpu"
-        self._lock = threading.Lock()
+        self.status, self.detail, self.device = "off", "", "cpu"
+        self.done = self.total = 0      # bytes of the first download, 0 when there is none
+        self.vis = self.txt = self.tokens = None
+        self.batch, self.words_on = 16, "cpu"
+        self.closing = False
+        self._lock, self._slock = threading.Lock(), threading.Lock()
+        self._tlock = self._lock  # words and pictures take turns: DirectML crashes the program when both run at the same moment
         self._on_status = on_status or (lambda s, d: None)
         self._text_cache = {}
 
@@ -25,82 +128,147 @@ class Clip:
         self.status, self.detail = status, detail
         self._on_status(status, detail)
 
+    def view(self):
+        return {"status": self.status, "detail": self.detail, "done": self.done, "total": self.total}
+
     def start(self):
-        if self.status in ("loading", "ready"):
-            return
+        with self._slock:
+            if self.status in ("loading", "ready"):
+                return
+            self.status = "loading"
         self._set("loading", "Loading the matching model")
         threading.Thread(target=self._load, daemon=True).start()
 
+    def _progress(self, done, total):
+        now = time.monotonic()
+        self.done, self.total = done, total
+        if now - getattr(self, "_told", 0) > 0.4:
+            self._told = now
+            self._set("loading", "Getting the matching model (only the first time)")
+
+    def _session(self, name, gpu):
+        import onnxruntime as ort
+        o = ort.SessionOptions()
+        o.log_severity_level = 3
+        if gpu:
+            o.enable_mem_pattern = False
+            how = [("DmlExecutionProvider", {"performance_preference": "high_performance", "device_filter": "gpu"})]
+        else:  # the full optimiser cannot read half precision files on the processor; the basic one gives the same scores
+            o.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+            o.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            how = ["CPUExecutionProvider"]
+        return ort.InferenceSession(str(LOCAL / name), o, providers=how)
+
+    def _open_pictures(self):
+        want = np.load(APP / "look.npz")["probe"]
+        import onnxruntime as ort
+        if "DmlExecutionProvider" in ort.get_available_providers() and os.environ.get("LOUPE_CPU") != "1":
+            try:
+                self.vis, self.device = self._session("onnx/vision_model_fp16.onnx", True), "gpu"
+                if self.vis.get_providers()[0] != "DmlExecutionProvider":
+                    raise RuntimeError("no graphics card that can do this")
+                got = self._run_pictures([probe_picture()])[0]
+                if not float(got @ want) > 0.995:  # also catches NaN
+                    raise RuntimeError("the graphics driver gave a wrong answer")
+                return
+            except Exception as e:
+                print(f"matching on the graphics card is not possible, using the processor: {e}", flush=True)
+        self.vis, self.device, self.batch = None, "cpu", 4
+        self.vis = self._session("onnx/vision_model_fp16.onnx", False)
+
+    def _open_words(self):
+        """On the graphics card this is several times faster, and the processor would need 1 GB of memory more."""
+        if self.device == "gpu":
+            try:
+                self.txt, self.words_on = self._session("onnx/text_model_fp16.onnx", True), "gpu"
+                if not float(self._run_words([PROBE])[0] @ np.load(APP / "look.npz")["words"]) > 0.995:
+                    raise RuntimeError("the graphics driver gave a wrong answer")
+                return
+            except Exception as e:
+                print(f"reading words on the graphics card is not possible, using the processor: {e}", flush=True)
+        self.txt = None
+        self.txt, self.words_on = self._session("onnx/text_model_fp16.onnx", False), "cpu"
+
+    def _run_words(self, texts):
+        out = self._norm(np.concatenate([self.txt.run(["text_embeds"], {"input_ids": np.array([self.tokens(t)], np.int64)})[0] for t in texts]))
+        if not np.isfinite(out).all():
+            raise RuntimeError("not a number")
+        return out
+
     def _load(self):
         try:
-            if any((LOCAL / d / "done").exists() for d in ("fp16", "fp32")):
-                os.environ.setdefault("HF_HUB_OFFLINE", "1")  # the local copy needs no network
-            import torch
-            from transformers import CLIPModel, CLIPProcessor
-            cuda = torch.cuda.is_available()
-            self.device = "cuda" if cuda else "cpu"
-            self._set("loading", "Loading the matching model" + (" on the GPU" if cuda else " on the CPU (slower)"))
-            local = LOCAL / ("fp16" if cuda else "fp32")
-            dtype = torch.float16 if cuda else torch.float32
-            model = None
-            if (local / "done").exists():
-                try:
-                    model = CLIPModel.from_pretrained(str(local), dtype=dtype, attn_implementation="sdpa")
-                    self.proc = CLIPProcessor.from_pretrained(str(local))
-                except Exception as e:  # a broken copy: drop it and load the original again
-                    print(f"local model copy failed, reloading: {e}", flush=True)
-                    shutil.rmtree(local, ignore_errors=True)
-                    model = None
-            if model is None:
-                self._set("loading", "Getting the matching model (1.7 GB, only the first time)")
-                os.environ.pop("HF_HUB_OFFLINE", None)
-                model = CLIPModel.from_pretrained(MODEL, dtype=dtype, attn_implementation="sdpa")
-                self.proc = CLIPProcessor.from_pretrained(MODEL)
-                try:  # a half-size copy on the app's own drive loads faster next time; marked done only when complete
-                    tmp = local.with_name(local.name + ".part")
-                    shutil.rmtree(tmp, ignore_errors=True)
-                    model.save_pretrained(str(tmp))
-                    self.proc.save_pretrained(str(tmp))
-                    (tmp / "done").write_text("ok", encoding="utf-8")
-                    shutil.rmtree(local, ignore_errors=True)
-                    os.replace(tmp, local)
-                except Exception as e:
-                    print(f"could not keep a local model copy: {e}", flush=True)
-            self.model = model.to(self.device).eval()
-            self.torch = torch
-            self.image_emb([__import__("PIL.Image", fromlist=["Image"]).new("RGB", (64, 64))])  # warm up
-            self._set("ready", "GPU" if cuda else "CPU")
+            if missing():
+                if not fetch_model(self._progress, lambda: self.closing):
+                    return
+            self.done = self.total = 0
+            self._set("loading", "Loading the matching model")
+            self.tokens = Tokens(LOCAL / "tokenizer.json")
+            with self._lock:
+                self._open_pictures()
+            with self._tlock:
+                self._open_words()
+            self._set("ready", "GPU" if self.device == "gpu" else "CPU")
+            for old in ("fp16", "fp32"):  # the copy that versions up to 0.3 kept for PyTorch
+                if (LOCAL / old / "done").is_file():
+                    shutil.rmtree(LOCAL / old, ignore_errors=True)
         except Exception as e:
-            self.model = None
-            self._set("failed", f"{type(e).__name__}: {str(e)[:160]}")
+            self.vis = None
+            self.done = self.total = 0
+            print(f"matching model: {type(e).__name__}: {e}", flush=True)
+            self._set("failed", f"{type(e).__name__}: {str(e)[:200]}")
 
     @property
     def ready(self):
         return self.status == "ready"
 
-    def _norm(self, t):
-        t = t.float()
-        return (t / t.norm(dim=-1, keepdim=True)).cpu().numpy().astype(np.float32)
+    @staticmethod
+    def _norm(a):
+        a = np.asarray(a, np.float32)
+        return a / np.linalg.norm(a, axis=-1, keepdims=True)
+
+    def _run_pictures(self, imgs):
+        x = np.stack([prepare(i) for i in imgs])
+        return self._norm(self.vis.run(["image_embeds"], {"pixel_values": x})[0])
 
     def image_emb(self, imgs):
-        torch = self.torch
-        with self._lock, torch.inference_mode():
-            px = self.proc(images=imgs, return_tensors="pt")["pixel_values"].to(self.device, self.model.dtype)
-            pooled = self.model.vision_model(pixel_values=px).pooler_output
-            return self._norm(self.model.visual_projection(pooled))
+        out, k = [], 0
+        while k < len(imgs):
+            with self._lock:  # one batch at a time, so a search and the PC pictures take turns
+                try:
+                    e = self._run_pictures(imgs[k:k + self.batch])
+                    if not np.isfinite(e).all():
+                        raise RuntimeError("not a number")
+                except Exception as err:
+                    if self.device != "gpu":
+                        raise
+                    print(f"graphics card failed with {self.batch} pictures: {err}", flush=True)
+                    if self.batch > 2:  # most often its memory is full
+                        self.batch //= 2
+                        continue
+                    self.device, self.batch = "cpu", 4
+                    self.vis = self._session("onnx/vision_model_fp16.onnx", False)
+                    self._set("ready", "CPU")
+                    continue
+            out.append(e)
+            k += len(e)
+        return np.concatenate(out)
 
     def text_emb(self, texts):
         key = tuple(texts)
-        if key in self._text_cache:
+        with self._tlock:
+            if key not in self._text_cache:
+                if len(self._text_cache) > 500:
+                    self._text_cache.clear()
+                try:
+                    self._text_cache[key] = self._run_words(texts)
+                except Exception as e:
+                    if self.words_on != "gpu":
+                        raise
+                    print(f"graphics card failed with words: {e}", flush=True)
+                    self.txt = None
+                    self.txt, self.words_on = self._session("onnx/text_model_fp16.onnx", False), "cpu"
+                    self._text_cache[key] = self._run_words(texts)
             return self._text_cache[key]
-        torch = self.torch
-        with self._lock, torch.inference_mode():
-            tok = self.proc(text=list(texts), return_tensors="pt", padding=True, truncation=True, max_length=77)
-            tok = {k: v.to(self.device) for k, v in tok.items() if k in ("input_ids", "attention_mask")}
-            pooled = self.model.text_model(**tok).pooler_output
-            out = self._norm(self.model.text_projection(pooled))
-        self._text_cache[key] = out
-        return out
 
 
 JUNK = ["a screenshot of a website", "a page of text", "a logo on a plain background", "an advertisement banner with text",
@@ -122,17 +290,22 @@ class Judge:
     WM_CUT = 0.02
     TEXT_MARGIN = 0.045  # query-named text-page prompt beating the query by this much = a text page (tests/junk_margin.py)
 
-    def __init__(self, clip, query, without=(), pos=None, neg=None, strictness="normal", skip_wm=False):
+    def __init__(self, clip, query, without=(), pos=None, neg=None, strictness="normal", skip_wm=False, english=""):
         self.clip = clip
         self.twm = clip.text_emb(WM) if skip_wm else None
         self.twm_ok = clip.text_emb(WM_OK) if skip_wm else None
         self.strict = strictness if strictness in self.LIKE else "normal"
         self.tq = None
         if query:
-            prompts = [f"a photo of {query}", f"{query}", f"an image of {query}", f"art of {query}"]
-            t = clip.text_emb(prompts).mean(axis=0)
-            self.tq = t / np.linalg.norm(t)
+            # The model learned from English. Words in another language are judged by their own text and by the English
+            # translation, whichever fits better, so a poor translation can never make a search worse.
+            rows = []
+            for q in readings(query, english):
+                t = clip.text_emb([f"a photo of {q}", q, f"an image of {q}", f"art of {q}"]).mean(axis=0)
+                rows.append(t / np.linalg.norm(t))
+            self.tq = np.stack(rows)
         # CLIP reads printed words, so a text page that says the query scores as on topic: junk that names the query wins there.
+        query = english or query
         qjunk = [f"a page of text about {query}", f"an article about {query} with paragraphs of text",
                  f"a screenshot of a website about {query}", f"a logo that says {query}"] if query else []
         self.tqj = clip.text_emb(qjunk) if qjunk else None
@@ -156,7 +329,7 @@ class Judge:
         sj = self.tj @ e
         sq = None
         if self.tq is not None:
-            sq = float(self.tq @ e)
+            sq = float((self.tq @ e).max())
             if sq < self.FLOOR[self.strict]:
                 return False, "off_topic", sq
             if float(sj[:self.n_junk].max()) > sq + 0.01:
@@ -182,68 +355,29 @@ class Judge:
         return True, "", score
 
 
-_AES = None
-_AES_ERR = None
-_AES_LOCK = threading.Lock()
+_LOOK = None
+_LOOK_ERR = ""
 
 
 def load_aesthetic():
-    """Loads the look-score weights once (slow the first time: run it in a thread). A failure is kept, not retried."""
-    global _AES, _AES_ERR
-    with _AES_LOCK:
-        if _AES is None and _AES_ERR is None:
-            try:
-                import torch
-                p = LOCAL / "aesthetic-l14.pth"
-                if not p.exists():
-                    _download_aesthetic(p)
-                sd = torch.load(str(p), map_location="cpu", weights_only=True)
-                w = np.eye(768, dtype=np.float64)
-                b = np.zeros(768, np.float64)
-                for i in (0, 2, 4, 6, 7):
-                    W = sd[f"layers.{i}.weight"].double().numpy()
-                    bb = sd[f"layers.{i}.bias"].double().numpy()
-                    w, b = W @ w, W @ b + bb
-                _AES = (w[0].astype(np.float32), float(b[0]))
-            except Exception as e:
-                _AES_ERR = f"{type(e).__name__}: {e}"
-        return _AES is not None
-
-
-AES_URL = "https://github.com/christophschuhmann/improved-aesthetic-predictor/raw/main/sac%2Blogos%2Bava1-l14-linearMSE.pth"
-
-
-def _download_aesthetic(p):
-    """About 3.7 MB, Apache-2.0 (LAION improved aesthetic predictor). Fetched once, saved atomically."""
-    import urllib.request
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".part")
-    req = urllib.request.Request(AES_URL, headers={"User-Agent": "Loupe"})
-    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as out:
-        got = 0
-        while True:
-            b = r.read(1 << 16)
-            if not b:
-                break
-            got += len(b)
-            if got > 20 * 1048576:
-                raise ValueError("look-score weights larger than expected")
-            out.write(b)
-    if got < 1_000_000:
-        tmp.unlink(missing_ok=True)
-        raise ValueError(f"look-score weights too small ({got} bytes)")
-    os.replace(tmp, p)
+    """The look score: one weight vector and a bias, worked out once from the LAION predictor (its layers are all linear)."""
+    global _LOOK, _LOOK_ERR
+    if _LOOK is None and not _LOOK_ERR:
+        try:
+            d = np.load(APP / "look.npz")
+            _LOOK = (d["v"], float(d["b"]))
+        except Exception as e:
+            _LOOK_ERR = f"{type(e).__name__}: {e}"
+    return _LOOK is not None
 
 
 def aes_error():
-    return _AES_ERR or ""
+    return _LOOK_ERR
 
 
 def aesthetic(embs):
-    """LAION improved aesthetic predictor (Apache-2.0) on normalised CLIP ViT-L/14 embeddings: about 1 to 10, higher looks better.
-
-    Its layers are all linear (no activations), so they collapse into one weight vector and a bias."""
+    """LAION improved aesthetic predictor (Apache-2.0) on normalised CLIP ViT-L/14 embeddings: about 1 to 10, higher looks better."""
     if not load_aesthetic():
-        raise RuntimeError(_AES_ERR)
-    v, b = _AES
+        raise RuntimeError(_LOOK_ERR)
+    v, b = _LOOK
     return np.asarray(embs, np.float32) @ v + b

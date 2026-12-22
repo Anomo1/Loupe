@@ -2,12 +2,38 @@
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
 
-HOME = Path(__file__).resolve().parent.parent
-DATA = Path(os.environ.get("LOUPE_DATA") or (HOME / "data"))
+APP = Path(__file__).resolve().parent
+HOME = APP.parent
+INSTALLED = bool(getattr(sys, "frozen", False))
+
+
+def known_folder(guid, fallback):
+    """Where Windows really keeps this folder: OneDrive and many people move Pictures and Downloads somewhere else."""
+    try:
+        import ctypes
+        import uuid
+        p = ctypes.c_wchar_p()
+        g = (ctypes.c_byte * 16)(*[b - 256 if b > 127 else b for b in uuid.UUID(guid).bytes_le])
+        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(p)) == 0 and p.value:
+            r = Path(p.value)
+            ctypes.windll.ole32.CoTaskMemFree(p)
+            return r
+    except Exception:
+        pass
+    return Path.home() / fallback
+
+
+PICTURES = known_folder("33e28130-4e1e-4676-835a-98395c3bc3bb", "Pictures")
+DOWNLOADS = known_folder("374de290-123f-4565-9164-39c4925e467b", "Downloads")
+_LOCAL = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Loupe"
+DATA = Path(os.environ.get("LOUPE_DATA") or (_LOCAL if INSTALLED else HOME / "data"))
+# The model is big: test folders share the one of the program.
+MODEL_DIR = Path(os.environ.get("LOUPE_MODEL") or (DATA if INSTALLED else HOME / "data") / "model")
 
 SCHEMA = """
 create table if not exists runs(
@@ -23,13 +49,15 @@ create index if not exists images_ukey on images(ukey);
 create table if not exists localfiles(path text primary key, size int, mtime real, sha text, phash int);
 create table if not exists refs(id integer primary key, path text, url text, emb blob, created real);
 create table if not exists settings(k text primary key, v text);
+create table if not exists english(q text primary key, en text);
+create table if not exists pcwords(path text primary key, mtime real, w int, h int, emb blob);
 """
 
 DEFAULTS = {
-    "out_dir": str(Path.home() / "Pictures" / "Loupe"),
+    "out_dir": str(PICTURES / "Loupe"),
     "name_template": "{query} {n}",
     "workers": 32,
-    "pc_folders": [str(Path.home() / "Pictures")],
+    "pc_folders": [str(PICTURES)],
     "near_dup": "normal",       # loose / normal / strict
     "safe": True,
     "sources": None,             # None = each source's default
@@ -38,6 +66,11 @@ DEFAULTS = {
     "write_info": True,
     "start_searxng": True,
     "save_format": "original",   # original / jpg / png / webp
+    "translate": True,           # let MyMemory turn the words into English for the matching model
+    "pc_words": False,           # describe-search over the pictures in pc_folders too
+    "signin": "",                # for pages you add: "" none, "firefox", or the path of a cookies.txt
+    "updates": True,             # ask GitHub once a day whether there is a newer Loupe
+    "lang": "",                  # "" = the language of Windows
 }
 
 
@@ -71,12 +104,24 @@ class Store:
             self.db.executemany(sql, rows)
             self.db.commit()
 
+    def note(self, k, default=None):
+        """Small things the program remembers for itself (window place, last update check)."""
+        r = self.q("select v from settings where k=?", ("_" + k,))
+        try:
+            return json.loads(r[0]["v"]) if r else default
+        except ValueError:
+            return default
+
+    def set_note(self, k, v):
+        self.x("insert into settings(k, v) values(?, ?) on conflict(k) do update set v=excluded.v", ("_" + k, json.dumps(v)))
+
     # settings
     def settings(self):
         s = dict(DEFAULTS)
         for r in self.q("select k, v from settings"):
             try:
-                s[r["k"]] = json.loads(r["v"])
+                if r["k"] in DEFAULTS:
+                    s[r["k"]] = json.loads(r["v"])
             except ValueError:
                 pass
         return s

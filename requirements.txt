@@ -1,15 +1,15 @@
-# Install PyTorch first (setup.cmd picks the GPU or CPU build), then: pip install -r requirements.txt
-torch>=2.1
-transformers>=4.40
-numpy
-scipy
-Pillow
-curl_cffi>=0.7
-gallery-dl
+# Loupe itself: pip install -r requirements.txt
+numpy>=2.0
+Pillow>=11
+onnxruntime-directml>=1.24
+curl_cffi>=0.13
 fastapi
 uvicorn
-pywebview>=5
+pywebview>=6
 send2trash
-# tests
+gallery-dl
+# tests and release
 httpx
 playwright
+pyinstaller
+scipy
